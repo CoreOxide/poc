@@ -159,3 +159,91 @@ def test_builder_second_invocation_hits_s3_cache(
     assert payload["engine"] == "cache", payload
     assert payload["size"] > 0, payload
     assert payload["duration_ms"] < 5000, payload
+
+
+def test_pyproject_toml_e2e_deploy(tmp_path: Path) -> None:
+    """Deploy a standalone stack using `pyproject_file` directly and invoke its consumer."""
+    cdk_cmd = _resolve_cdk_cmd()
+    if cdk_cmd is None:
+        pytest.skip("Neither cdk nor npx CLI on PATH")
+
+    region = _resolve_region()
+    stack_name = f"LambdaDepsBuilderPyprojectE2E-{uuid.uuid4().hex[:8]}"
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "e2e-pyproject"\nversion = "0.1.0"\ndependencies = ["requests>=2.32.0"]\n',
+        encoding="utf-8",
+    )
+    consumer_dir = _PROJECT_DIR / "lambda_deps_builder" / "example" / "consumer_handler"
+    app_file = tmp_path / "app.py"
+    app_file.write_text(
+        f"""
+from pathlib import Path
+import aws_cdk as cdk
+from aws_cdk import CfnOutput, Duration, Stack
+from aws_cdk import aws_lambda as lambda_
+from lambda_deps_builder import LambdaDepsBuilder
+
+app = cdk.App()
+stack = Stack(app, {stack_name!r})
+builder = LambdaDepsBuilder(
+    stack,
+    "PyprojectDeps",
+    pyproject_file=Path({str(pyproject)!r}),
+    target_runtime=lambda_.Runtime.PYTHON_3_12,
+    target_architecture=lambda_.Architecture.X86_64,
+)
+layer = builder.as_layer_version(stack, "PyprojectLayer")
+fn = lambda_.Function(
+    stack,
+    "Consumer",
+    runtime=lambda_.Runtime.PYTHON_3_12,
+    architecture=lambda_.Architecture.X86_64,
+    handler="handler.handler",
+    code=lambda_.Code.from_asset({str(consumer_dir)!r}),
+    layers=[layer],
+    timeout=Duration.seconds(15),
+)
+CfnOutput(stack, "ConsumerFunctionName", value=fn.function_name)
+app.synth()
+""",
+        encoding="utf-8",
+    )
+
+    env = {
+        **os.environ,
+        "CDK_DEFAULT_REGION": region,
+        "AWS_REGION": region,
+    }
+    import sys
+
+    app_cmd = f"{sys.executable} {app_file}"
+    try:
+        subprocess.run(
+            [*cdk_cmd, "--app", app_cmd, "deploy", "--require-approval", "never", "--ci"],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+        )
+        cfn = boto3.client("cloudformation", region_name=region)
+        outputs = {
+            o["OutputKey"]: o["OutputValue"]
+            for o in cfn.describe_stacks(StackName=stack_name)["Stacks"][0].get("Outputs", [])
+        }
+        response = boto3.client("lambda", region_name=region).invoke(
+            FunctionName=outputs["ConsumerFunctionName"],
+            InvocationType="RequestResponse",
+            Payload=b"{}",
+        )
+        payload_bytes = response["Payload"].read()
+        assert response.get("FunctionError") is None, payload_bytes.decode(errors="replace")
+        payload = json.loads(payload_bytes)
+        assert payload["status"] == 200, payload
+        assert payload["len"] > 0, payload
+    finally:
+        subprocess.run(
+            [*cdk_cmd, "--app", app_cmd, "destroy", "--force", "--ci"],
+            cwd=tmp_path,
+            env=env,
+            check=False,
+        )

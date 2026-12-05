@@ -950,6 +950,144 @@ def test_cache_bucket_with_enable_cache_false_raises(
         )
 
 
+def test_synth_from_pyproject_toml_and_cache_stability(tmp_path: Path) -> None:
+    pyp1 = tmp_path / "p1.toml"
+    pyp1.write_text(
+        """
+[project]
+name = "svc"
+version = "0.1.0"
+dependencies = ["requests>=2.32.3"]
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.34"]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.ruff]
+line-length = 88
+""",
+        encoding="utf-8",
+    )
+    pyp2 = tmp_path / "p2.toml"
+    pyp2.write_text(
+        """
+[project]
+name = "svc"
+version = "0.2.0"
+dependencies = ["requests>=2.32.3"]
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.34"]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.ruff]
+line-length = 120
+""",
+        encoding="utf-8",
+    )
+
+    app = cdk.App()
+    s1 = Stack(app, "S1")
+    b1 = LambdaDepsBuilder(s1, "Deps", pyproject_file=pyp1)
+    b1.as_layer_version(s1, "Layer")
+
+    s2 = Stack(app, "S2")
+    b2 = LambdaDepsBuilder(s2, "Deps", pyproject_file=pyp2)
+
+    s3_stack = Stack(app, "S3Stack")
+    b3 = LambdaDepsBuilder(
+        s3_stack, "Deps", pyproject_file=pyp1, extras=["s3"], dependency_groups=["dev"]
+    )
+
+    assert b1.dependency_source == "pyproject.toml"
+    assert b1.resolved_requirements == "requests>=2.32.3\n"
+    assert b1.cache_hash == b2.cache_hash
+    assert b1.cache_key == b2.cache_key
+    assert b3.cache_hash != b1.cache_hash
+    assert "boto3>=1.34" in b3.resolved_requirements
+    assert "pytest>=8.0" in b3.resolved_requirements
+
+    template = Template.from_stack(s1)
+    template.has_resource_properties(
+        "AWS::Lambda::LayerVersion",
+        Match.object_like({"CompatibleRuntimes": ["python3.12"]}),
+    )
+
+
+def test_synth_from_poetry_lock_and_uv_lock_stages_requirements(tmp_path: Path) -> None:
+    from lambda_deps_builder.construct import _stage_handler_asset
+    from lambda_deps_builder.requirements_resolver import resolve_requirements
+
+    poetry_lock = tmp_path / "poetry.lock"
+    poetry_lock.write_text(
+        """
+[[package]]
+name = "requests"
+version = "2.32.3"
+groups = ["main"]
+optional = false
+
+[metadata]
+lock-version = "2.0"
+content-hash = "abc"
+""",
+        encoding="utf-8",
+    )
+
+    uv_lock = tmp_path / "uv.lock"
+    uv_lock.write_text(
+        """
+version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "requests" }]
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+source = { registry = "https://pypi.org/simple" }
+""",
+        encoding="utf-8",
+    )
+
+    app = cdk.App()
+    stack = Stack(app, "LockStack")
+    b_poetry = LambdaDepsBuilder(stack, "PoetryDeps", lockfile=poetry_lock)
+    b_uv = LambdaDepsBuilder(stack, "UvDeps", lockfile=uv_lock)
+
+    assert b_poetry.dependency_source == "poetry.lock"
+    assert b_uv.dependency_source == "uv.lock"
+    assert b_poetry.resolved_requirements == "requests==2.32.3\n"
+    assert b_uv.resolved_requirements == "requests==2.32.3\n"
+    assert b_poetry.cache_hash == b_uv.cache_hash
+
+    resolved = resolve_requirements(lockfile=uv_lock)
+    staged_dir = Path(_stage_handler_asset(resolved.content.encode("utf-8")))
+    assert (staged_dir / "requirements.txt").read_text(encoding="utf-8") == "requests==2.32.3\n"
+
+
+def test_synth_rejects_missing_or_multiple_dependency_sources(tmp_requirements_file: Path) -> None:
+    app = cdk.App()
+    stack = Stack(app, "BadArgs")
+    with pytest.raises(ValueError, match="Exactly one"):
+        LambdaDepsBuilder(stack, "NoneProvided")
+    with pytest.raises(ValueError, match="Exactly one"):
+        LambdaDepsBuilder(
+            stack,
+            "BothProvided",
+            requirements_txt_file=tmp_requirements_file,
+            pyproject_file=tmp_requirements_file,
+        )
+
+
 def _iter_resource_entries(resource):
     if resource is None:
         return
