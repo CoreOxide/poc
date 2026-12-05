@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ from aws_cdk.assertions import Match, Template
 
 import aws_cdk as cdk
 
-from lambda_deps_builder import LambdaDepsBuilder
+from lambda_deps_builder import LambdaDepsBuilder, compute_cache_hash
 
 
 def _synth_stack(builder_factory) -> Template:
@@ -40,7 +41,9 @@ def test_default_synthesizes_bucket_trigger_and_layer(tmp_requirements_file: Pat
             {
                 "CompatibleRuntimes": ["python3.12"],
                 "CompatibleArchitectures": ["x86_64"],
-                "Content": Match.object_like({"S3Key": "deps-x86_64-Deps.zip"}),
+                "Content": Match.object_like(
+                    {"S3Key": Match.string_like_regexp(r"^cache/python3\.12-x86_64-[0-9a-f]{16}\.zip$")}
+                ),
             }
         ),
     )
@@ -67,7 +70,9 @@ def test_arm64_propagates_to_function_and_layer(tmp_requirements_file: Path) -> 
         Match.object_like(
             {
                 "CompatibleArchitectures": ["arm64"],
-                "Content": Match.object_like({"S3Key": "deps-arm64-DepsArm.zip"}),
+                "Content": Match.object_like(
+                    {"S3Key": Match.string_like_regexp(r"^cache/python3\.12-arm64-[0-9a-f]{16}\.zip$")}
+                ),
             }
         ),
     )
@@ -179,8 +184,11 @@ def test_two_architectures_share_bucket_with_distinct_keys(
                 key = _extract_object_key(resource_entry)
                 if key is not None:
                     s3_keys.add(key)
-    assert {"deps-x86_64-DepsX86.zip", "deps-arm64-DepsArm.zip"}.issubset(s3_keys), (
-        f"expected per-architecture keys in PutObject grants, got {s3_keys}"
+    assert any(re.match(r"^cache/python3\.12-x86_64-[0-9a-f]{16}\.zip$", k) for k in s3_keys), (
+        f"expected x86_64 content-addressed key in PutObject grants, got {s3_keys}"
+    )
+    assert any(re.match(r"^cache/python3\.12-arm64-[0-9a-f]{16}\.zip$", k) for k in s3_keys), (
+        f"expected arm64 content-addressed key in PutObject grants, got {s3_keys}"
     )
 
 
@@ -227,37 +235,91 @@ def test_build_settings_propagate(tmp_requirements_file: Path) -> None:
     )
 
 
-def test_same_arch_different_ids_get_distinct_keys(tmp_requirements_file: Path) -> None:
+def test_same_arch_different_reqs_get_distinct_keys(
+    tmp_path: Path,
+) -> None:
+    req_a = tmp_path / "req_a.txt"
+    req_b = tmp_path / "req_b.txt"
+    req_a.write_text("requests==2.32.3\n")
+    req_b.write_text("httpx==0.27.0\n")
+
+    captured: dict = {}
+
     def factory(stack: Stack) -> None:
         bucket = s3.Bucket(stack, "Shared")
-        LambdaDepsBuilder(
+        captured["b1"] = LambdaDepsBuilder(
+            stack,
+            "ApiDeps",
+            requirements_txt_file=req_a,
+            deps_bucket=bucket,
+        )
+        captured["b2"] = LambdaDepsBuilder(
+            stack,
+            "WorkerDeps",
+            requirements_txt_file=req_b,
+            deps_bucket=bucket,
+        )
+
+    _synth_stack(factory)
+    assert captured["b1"].deps_key != captured["b2"].deps_key
+
+
+def test_identical_inputs_deduplicate_to_same_cache_key(
+    tmp_requirements_file: Path,
+) -> None:
+    app = cdk.App()
+    stack = Stack(app, "Dedup")
+    bucket = s3.Bucket(stack, "Shared")
+    b1 = LambdaDepsBuilder(
+        stack,
+        "ApiDeps",
+        requirements_txt_file=tmp_requirements_file,
+        deps_bucket=bucket,
+    )
+    b2 = LambdaDepsBuilder(
+        stack,
+        "WorkerDeps",
+        requirements_txt_file=tmp_requirements_file,
+        deps_bucket=bucket,
+    )
+    assert b1.deps_key == b2.deps_key
+    assert b1.cache_hash == b2.cache_hash
+
+
+def test_disable_cache_uses_legacy_per_id_keys(tmp_requirements_file: Path) -> None:
+    def factory(stack: Stack) -> None:
+        bucket = s3.Bucket(stack, "Shared")
+        b1 = LambdaDepsBuilder(
             stack,
             "ApiDeps",
             requirements_txt_file=tmp_requirements_file,
             deps_bucket=bucket,
+            enable_cache=False,
         )
-        LambdaDepsBuilder(
+        b2 = LambdaDepsBuilder(
             stack,
             "WorkerDeps",
             requirements_txt_file=tmp_requirements_file,
             deps_bucket=bucket,
+            enable_cache=False,
         )
+        assert b1.enable_cache is False
+        assert b1.cache_bucket is None
+        assert b1.cache_key is None
+        assert b1.deps_key == "deps-x86_64-ApiDeps.zip"
+        assert b2.deps_key == "deps-x86_64-WorkerDeps.zip"
+        assert b1.report_key == "layer-analysis-x86_64-ApiDeps.html"
 
     template = _synth_stack(factory)
-
-    s3_keys: set = set()
-    for policy in template.find_resources("AWS::IAM::Policy").values():
-        for statement in policy["Properties"]["PolicyDocument"]["Statement"]:
-            actions = statement.get("Action")
-            actions = actions if isinstance(actions, list) else [actions]
-            if "s3:PutObject" not in actions:
-                continue
-            for resource_entry in _iter_resource_entries(statement.get("Resource")):
-                key = _extract_object_key(resource_entry)
-                if key is not None:
-                    s3_keys.add(key)
-    assert {"deps-x86_64-ApiDeps.zip", "deps-x86_64-WorkerDeps.zip"}.issubset(s3_keys), (
-        f"same-arch builders must get unique keys, got {s3_keys}"
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        Match.object_like(
+            {
+                "Environment": {
+                    "Variables": Match.object_like({"ENABLE_CACHE": "0"})
+                }
+            }
+        ),
     )
 
 
@@ -436,10 +498,9 @@ def test_default_enables_size_report_with_iam_and_cfn_output(
     b = captured["builder"]
 
     assert b.generate_size_report is True
-    assert b.report_key == "layer-analysis-x86_64-Deps.html"
-    assert b.report_s3_uri is not None and b.report_s3_uri.endswith(
-        "/layer-analysis-x86_64-Deps.html"
-    )
+    assert b.report_key is not None
+    assert re.match(r"^cache/python3\.12-x86_64-[0-9a-f]{16}\.html$", b.report_key)
+    assert b.report_s3_uri is not None and b.report_s3_uri.endswith(f"/{b.report_key}")
 
     template.has_resource_properties(
         "AWS::Lambda::Function",
@@ -449,7 +510,7 @@ def test_default_enables_size_report_with_iam_and_cfn_output(
                     "Variables": Match.object_like(
                         {
                             "GENERATE_SIZE_REPORT": "1",
-                            "REPORT_OBJECT_KEY": "layer-analysis-x86_64-Deps.html",
+                            "REPORT_OBJECT_KEY": b.report_key,
                             "TARGET_RUNTIME": "python3.12",
                             "TARGET_ARCHITECTURE": "x86_64",
                         }
@@ -470,7 +531,7 @@ def test_default_enables_size_report_with_iam_and_cfn_output(
                 key = _extract_object_key(resource_entry)
                 if key is not None:
                     s3_keys.add(key)
-    assert {"deps-x86_64-Deps.zip", "layer-analysis-x86_64-Deps.html"}.issubset(s3_keys)
+    assert {b.deps_key, b.report_key}.issubset(s3_keys)
 
     outputs = template.to_json().get("Outputs", {})
     assert any(k.startswith("DepsLayerAnalysisReportUri") for k in outputs)
@@ -547,20 +608,27 @@ def test_custom_report_output_key_and_suppressed_cfn_output(
     assert not any("LayerAnalysisReportUri" in k for k in outputs)
 
 
-def test_sibling_builders_get_distinct_report_keys(tmp_requirements_file: Path) -> None:
+def test_sibling_builders_with_different_reqs_get_distinct_report_keys(
+    tmp_path: Path,
+) -> None:
+    req_a = tmp_path / "req_a.txt"
+    req_b = tmp_path / "req_b.txt"
+    req_a.write_text("requests==2.32.3\n")
+    req_b.write_text("httpx==0.27.0\n")
+
     app = cdk.App()
     stack = Stack(app, "Siblings")
     bucket = s3.Bucket(stack, "Shared")
     b1 = LambdaDepsBuilder(
         stack,
         "ApiDeps",
-        requirements_txt_file=tmp_requirements_file,
+        requirements_txt_file=req_a,
         deps_bucket=bucket,
     )
     b2 = LambdaDepsBuilder(
         stack,
         "WorkerDeps",
-        requirements_txt_file=tmp_requirements_file,
+        requirements_txt_file=req_b,
         deps_bucket=bucket,
     )
     assert b1.report_key != b2.report_key
@@ -675,6 +743,210 @@ def test_missing_strip_binary_raises(tmp_requirements_file: Path, tmp_path: Path
             "Deps",
             requirements_txt_file=tmp_requirements_file,
             strip_binary_path=tmp_path / "does-not-exist-strip",
+        )
+
+
+def test_compute_cache_hash_determinism_and_normalization() -> None:
+    base_kwargs = dict(
+        requirements_content=b"requests==2.32.3\npackaging==24.0\n",
+        target_runtime="python3.12",
+        target_architecture="x86_64",
+        slim_layer=True,
+        strip_binaries=True,
+        prune_tests=True,
+        prune_dist_info=False,
+        exclude_patterns=["*.csv", "boto3*"],
+    )
+    h1 = compute_cache_hash(**base_kwargs)
+    assert len(h1) == 64
+
+    # CRLF vs LF parity
+    crlf_kwargs = {
+        **base_kwargs,
+        "requirements_content": b"requests==2.32.3\r\npackaging==24.0\r\n",
+    }
+    assert compute_cache_hash(**crlf_kwargs) == h1
+
+    # exclude_patterns order independence
+    reordered = {**base_kwargs, "exclude_patterns": ["boto3*", "*.csv"]}
+    assert compute_cache_hash(**reordered) == h1
+
+    # Changing runtime, architecture, requirements, or slimming changes hash
+    assert compute_cache_hash(**{**base_kwargs, "target_runtime": "python3.13"}) != h1
+    assert compute_cache_hash(**{**base_kwargs, "target_architecture": "arm64"}) != h1
+    assert compute_cache_hash(**{**base_kwargs, "requirements_content": b"httpx==0.27.0\n"}) != h1
+    assert compute_cache_hash(**{**base_kwargs, "prune_dist_info": True}) != h1
+    assert compute_cache_hash(**{**base_kwargs, "strip_binary_content": b"strip-elf"}) != h1
+
+    # When slim_layer=False, slimming sub-flags are normalized so they don't bust cache
+    no_slim_a = compute_cache_hash(**{**base_kwargs, "slim_layer": False, "strip_binaries": True, "exclude_patterns": ["a"]})
+    no_slim_b = compute_cache_hash(**{**base_kwargs, "slim_layer": False, "strip_binaries": False, "exclude_patterns": ["b"]})
+    assert no_slim_a == no_slim_b
+
+
+def test_cache_hash_is_engine_agnostic(tmp_requirements_file: Path) -> None:
+    app = cdk.App()
+    stack = Stack(app, "EngineAgnostic")
+    b_uv = LambdaDepsBuilder(
+        stack,
+        "UvDeps",
+        requirements_txt_file=tmp_requirements_file,
+        build_engine="uv",
+    )
+    b_pip = LambdaDepsBuilder(
+        stack,
+        "PipDeps",
+        requirements_txt_file=tmp_requirements_file,
+        build_engine="pip",
+    )
+    assert b_uv.cache_hash == b_pip.cache_hash
+    assert b_uv.cache_key == b_pip.cache_key
+
+
+def test_standalone_cache_bucket_is_reused_zero_copy(tmp_requirements_file: Path) -> None:
+    captured: dict = {}
+
+    def factory(stack: Stack) -> None:
+        shared_cache = s3.Bucket(stack, "GlobalCache")
+        b = LambdaDepsBuilder(
+            stack,
+            "Deps",
+            requirements_txt_file=tmp_requirements_file,
+            cache_bucket=shared_cache,
+        )
+        b.as_layer_version(stack, "Layer")
+        captured["builder"] = b
+
+    template = _synth_stack(factory)
+    b = captured["builder"]
+
+    # Zero extra per-stack bucket created
+    template.resource_count_is("AWS::S3::Bucket", 1)
+    assert b.deps_bucket is b.cache_bucket
+    assert b.deps_key == b.cache_key
+
+    # Grant put and read (for head_object -> 404 on miss)
+    template.has_resource_properties(
+        "AWS::IAM::Policy",
+        Match.object_like(
+            {
+                "PolicyDocument": Match.object_like(
+                    {
+                        "Statement": Match.array_with(
+                            [
+                                Match.object_like(
+                                    {
+                                        "Action": Match.array_with(["s3:PutObject"]),
+                                        "Effect": "Allow",
+                                    }
+                                ),
+                                Match.object_like(
+                                    {
+                                        "Action": Match.array_with(["s3:GetObject*"]),
+                                        "Effect": "Allow",
+                                    }
+                                ),
+                            ]
+                        )
+                    }
+                )
+            }
+        ),
+    )
+
+
+def test_cache_bucket_paired_with_deps_bucket_grants_both(
+    tmp_requirements_file: Path,
+) -> None:
+    captured: dict = {}
+
+    def factory(stack: Stack) -> None:
+        cache_bkt = s3.Bucket(stack, "GlobalCache")
+        deps_bkt = s3.Bucket(stack, "StackDeps")
+        b = LambdaDepsBuilder(
+            stack,
+            "Deps",
+            requirements_txt_file=tmp_requirements_file,
+            deps_bucket=deps_bkt,
+            cache_bucket=cache_bkt,
+            output_key="custom/layer.zip",
+        )
+        captured["builder"] = b
+
+    template = _synth_stack(factory)
+    b = captured["builder"]
+
+    template.resource_count_is("AWS::S3::Bucket", 2)
+    assert b.deps_bucket is not b.cache_bucket
+    assert b.deps_key == "custom/layer.zip"
+    assert b.cache_key is not None and b.cache_key.startswith("cache/")
+
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        Match.object_like(
+            {
+                "Environment": {
+                    "Variables": Match.object_like(
+                        {
+                            "OBJECT_KEY": "custom/layer.zip",
+                            "CACHE_OBJECT_KEY": b.cache_key,
+                            "ENABLE_CACHE": "1",
+                        }
+                    )
+                }
+            }
+        ),
+    )
+
+
+def test_cache_key_prefix_normalization_and_force_rebuild(
+    tmp_requirements_file: Path,
+) -> None:
+    def factory(stack: Stack) -> None:
+        b1 = LambdaDepsBuilder(
+            stack,
+            "NoSlash",
+            requirements_txt_file=tmp_requirements_file,
+            cache_key_prefix="/shared/layers",
+            force_rebuild=True,
+        )
+        b2 = LambdaDepsBuilder(
+            stack,
+            "EmptyPrefix",
+            requirements_txt_file=tmp_requirements_file,
+            cache_key_prefix="",
+        )
+        assert b1.cache_key is not None and b1.cache_key.startswith("shared/layers/python3.12-")
+        assert b2.cache_key is not None and b2.cache_key.startswith("python3.12-")
+        assert b1.force_rebuild is True
+        assert b2.force_rebuild is False
+
+    template = _synth_stack(factory)
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        Match.object_like(
+            {
+                "Environment": {
+                    "Variables": Match.object_like({"FORCE_REBUILD": "1"})
+                }
+            }
+        ),
+    )
+
+
+def test_cache_bucket_with_enable_cache_false_raises(
+    tmp_requirements_file: Path,
+) -> None:
+    app = cdk.App()
+    stack = Stack(app, "InvalidCache")
+    bucket = s3.Bucket(stack, "Cache")
+    with pytest.raises(ValueError, match="cache_bucket cannot be specified"):
+        LambdaDepsBuilder(
+            stack,
+            "Deps",
+            requirements_txt_file=tmp_requirements_file,
+            enable_cache=False,
+            cache_bucket=bucket,
         )
 
 

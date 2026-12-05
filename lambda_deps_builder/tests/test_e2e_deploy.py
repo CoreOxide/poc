@@ -136,3 +136,26 @@ def test_size_report_html_uploaded_to_s3(
     assert html_body.startswith("<!DOCTYPE html>")
     assert "requests" in html_body
     assert expected_arch in html_body
+
+
+@pytest.mark.parametrize("builder_output_key", ["BuilderX86FunctionName", "BuilderArmFunctionName"])
+def test_builder_second_invocation_hits_s3_cache(
+    deployed_stack: dict, builder_output_key: str
+) -> None:
+    function_name = deployed_stack["outputs"][builder_output_key]
+
+    response = boto3.client("lambda", region_name=deployed_stack["region"]).invoke(
+        FunctionName=function_name,
+        InvocationType="RequestResponse",
+        Payload=b"{}",
+    )
+    payload_bytes = response["Payload"].read()
+
+    assert response.get("FunctionError") is None, (
+        f"{builder_output_key} returned FunctionError: {payload_bytes.decode(errors='replace')}"
+    )
+    payload = json.loads(payload_bytes)
+    assert payload["cache_hit"] is True, payload
+    assert payload["engine"] == "cache", payload
+    assert payload["size"] > 0, payload
+    assert payload["duration_ms"] < 5000, payload

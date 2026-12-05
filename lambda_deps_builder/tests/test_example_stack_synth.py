@@ -7,6 +7,7 @@ each layer's `DependsOn` containing its own trigger custom resource.
 """
 
 import json
+import re
 from pathlib import Path
 
 import aws_cdk as cdk
@@ -82,10 +83,8 @@ def test_layers_have_matching_architecture_and_distinct_keys(
         ]["S3Key"]
         for layer in layers.values()
     }
-    assert pairs == {
-        "x86_64": "deps-x86_64-RequestsDepsX86.zip",
-        "arm64": "deps-arm64-RequestsDepsArm.zip",
-    }
+    assert re.match(r"^cache/python3\.12-x86_64-[0-9a-f]{16}\.zip$", pairs["x86_64"])
+    assert re.match(r"^cache/python3\.12-arm64-[0-9a-f]{16}\.zip$", pairs["arm64"])
 
 
 def test_each_layer_depends_on_its_own_trigger(synthesized_template: dict) -> None:
@@ -146,6 +145,8 @@ def test_outputs_expose_consumer_function_names(synthesized_template: dict) -> N
     outputs = synthesized_template.get("Outputs", {})
     assert "ConsumerX86FunctionName" in outputs
     assert "ConsumerArmFunctionName" in outputs
+    assert "BuilderX86FunctionName" in outputs
+    assert "BuilderArmFunctionName" in outputs
     assert "DepsBucketName" in outputs
     assert "ReportKeyX86" in outputs
     assert "ReportKeyArm" in outputs
@@ -160,12 +161,12 @@ def test_builder_handler_env_carries_bucket_and_key(synthesized_template: dict) 
     for logical_id, builder in builders.items():
         env = builder["Properties"]["Environment"]["Variables"]
         assert "BUCKET_NAME" in env, f"{logical_id} missing BUCKET_NAME"
-        assert env["OBJECT_KEY"] in {
-            "deps-x86_64-RequestsDepsX86.zip",
-            "deps-arm64-RequestsDepsArm.zip",
-        }, f"{logical_id} unexpected OBJECT_KEY: {env['OBJECT_KEY']}"
+        assert re.match(
+            r"^cache/python3\.12-(x86_64|arm64)-[0-9a-f]{16}\.zip$", env["OBJECT_KEY"]
+        ), f"{logical_id} unexpected OBJECT_KEY: {env['OBJECT_KEY']}"
+        assert env["ENABLE_CACHE"] == "1"
         assert env["GENERATE_SIZE_REPORT"] == "1"
-        assert env["REPORT_OBJECT_KEY"] in {
-            "layer-analysis-x86_64-RequestsDepsX86.html",
-            "layer-analysis-arm64-RequestsDepsArm.html",
-        }, f"{logical_id} unexpected REPORT_OBJECT_KEY: {env['REPORT_OBJECT_KEY']}"
+        assert re.match(
+            r"^cache/python3\.12-(x86_64|arm64)-[0-9a-f]{16}\.html$",
+            env["REPORT_OBJECT_KEY"],
+        ), f"{logical_id} unexpected REPORT_OBJECT_KEY: {env['REPORT_OBJECT_KEY']}"

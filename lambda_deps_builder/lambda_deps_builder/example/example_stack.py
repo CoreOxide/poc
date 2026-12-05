@@ -45,6 +45,12 @@ class ExampleStack(Stack):
             if builder.report_key is not None:
                 CfnOutput(self, f"ReportKey{arch_name}", value=builder.report_key)
 
+            CfnOutput(
+                self,
+                f"Builder{arch_name}FunctionName",
+                value=builder.trigger.function_name,
+            )
+
             consumer = lambda_.Function(
                 self,
                 f"Consumer{arch_name}",

@@ -570,3 +570,259 @@ def test_handler_skips_slimming_when_disabled(
     assert result["slim"]["enabled"] is False
     assert result["slim"]["saved_bytes"] == 0
 
+
+def _make_s3_404_error():
+    err = Exception("Not Found")
+    err.response = {
+        "Error": {"Code": "404", "Message": "Not Found"},
+        "ResponseMetadata": {"HTTPStatusCode": 404},
+    }
+    return err
+
+
+def test_handler_cache_hit_same_bucket_zero_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_boto3: MagicMock,
+    handler_module,
+) -> None:
+    _patch_build_paths(monkeypatch, handler_module, tmp_path)
+    monkeypatch.setenv("BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("OBJECT_KEY", "cache/python3.12-x86_64-0123456789abcdef.zip")
+    monkeypatch.setenv("ENABLE_CACHE", "1")
+    monkeypatch.setenv("CACHE_HASH", "0123456789abcdef" * 4)
+    monkeypatch.setenv("CACHE_BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv(
+        "CACHE_OBJECT_KEY", "cache/python3.12-x86_64-0123456789abcdef.zip"
+    )
+    monkeypatch.setenv("GENERATE_SIZE_REPORT", "1")
+    monkeypatch.setenv(
+        "REPORT_OBJECT_KEY", "cache/python3.12-x86_64-0123456789abcdef.html"
+    )
+    monkeypatch.setenv(
+        "CACHE_REPORT_OBJECT_KEY", "cache/python3.12-x86_64-0123456789abcdef.html"
+    )
+
+    def fail_subprocess(*args, **kwargs):
+        raise AssertionError("subprocess.run must not be called on cache hit")
+
+    monkeypatch.setattr(handler_module.subprocess, "run", fail_subprocess)
+    s3_client = MagicMock(name="s3_client")
+    s3_client.head_object.side_effect = [
+        {"ContentLength": 12345},
+        {"ContentLength": 4567},
+    ]
+    fake_boto3.client.return_value = s3_client
+
+    result = handler_module.handler({}, None)
+
+    assert result["cache_hit"] is True
+    assert result["engine"] == "cache"
+    assert result["size"] == 12345
+    assert result["report_key"] == "cache/python3.12-x86_64-0123456789abcdef.html"
+    s3_client.copy_object.assert_not_called()
+    s3_client.upload_file.assert_not_called()
+
+
+def test_handler_cache_hit_cross_bucket_copies_zip_and_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_boto3: MagicMock,
+    handler_module,
+) -> None:
+    _patch_build_paths(monkeypatch, handler_module, tmp_path)
+    monkeypatch.setenv("BUCKET_NAME", "stack-bucket")
+    monkeypatch.setenv("OBJECT_KEY", "custom/layer.zip")
+    monkeypatch.setenv("ENABLE_CACHE", "1")
+    monkeypatch.setenv("CACHE_HASH", "abcdef0123456789" * 4)
+    monkeypatch.setenv("CACHE_BUCKET_NAME", "global-cache")
+    monkeypatch.setenv(
+        "CACHE_OBJECT_KEY", "cache/python3.12-x86_64-abcdef0123456789.zip"
+    )
+    monkeypatch.setenv("GENERATE_SIZE_REPORT", "1")
+    monkeypatch.setenv("REPORT_OBJECT_KEY", "custom/report.html")
+    monkeypatch.setenv(
+        "CACHE_REPORT_OBJECT_KEY", "cache/python3.12-x86_64-abcdef0123456789.html"
+    )
+
+    monkeypatch.setattr(
+        handler_module.subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not build")),
+    )
+    s3_client = MagicMock(name="s3_client")
+    s3_client.head_object.side_effect = [
+        {"ContentLength": 9999},
+        {"ContentLength": 2222},
+    ]
+    fake_boto3.client.return_value = s3_client
+
+    result = handler_module.handler({}, None)
+
+    assert result["cache_hit"] is True
+    assert result["engine"] == "cache"
+    assert s3_client.copy_object.call_count == 2
+    s3_client.copy_object.assert_any_call(
+        CopySource={
+            "Bucket": "global-cache",
+            "Key": "cache/python3.12-x86_64-abcdef0123456789.zip",
+        },
+        Bucket="stack-bucket",
+        Key="custom/layer.zip",
+    )
+    s3_client.copy_object.assert_any_call(
+        CopySource={
+            "Bucket": "global-cache",
+            "Key": "cache/python3.12-x86_64-abcdef0123456789.html",
+        },
+        Bucket="stack-bucket",
+        Key="custom/report.html",
+    )
+    s3_client.upload_file.assert_not_called()
+
+
+def test_handler_cache_partial_hit_rebuilds_when_report_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_boto3: MagicMock,
+    handler_module,
+) -> None:
+    zip_path, warm_uv_bin, _, _ = _patch_build_paths(monkeypatch, handler_module, tmp_path)
+    monkeypatch.setenv("BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("OBJECT_KEY", "cache/deps.zip")
+    monkeypatch.setenv("BUILD_ENGINE", "pip")
+    monkeypatch.setenv("ENABLE_CACHE", "1")
+    monkeypatch.setenv("CACHE_HASH", "1111222233334444" * 4)
+    monkeypatch.setenv("CACHE_BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("CACHE_OBJECT_KEY", "cache/deps.zip")
+    monkeypatch.setenv("GENERATE_SIZE_REPORT", "1")
+    monkeypatch.setenv("REPORT_OBJECT_KEY", "cache/deps.html")
+    monkeypatch.setenv("CACHE_REPORT_OBJECT_KEY", "cache/deps.html")
+
+    s3_client = MagicMock(name="s3_client")
+    s3_client.head_object.side_effect = [
+        {"ContentLength": 5555},
+        _make_s3_404_error(),
+    ]
+    fake_boto3.client.return_value = s3_client
+
+    monkeypatch.setattr(
+        handler_module.subprocess,
+        "run",
+        lambda cmd, check, env: _fake_run(
+            cmd, check, env, fixture_files={"pkg/__init__.py": "OK\n"}, warm_uv_bin=warm_uv_bin
+        ),
+    )
+
+    result = handler_module.handler({}, None)
+
+    assert result["cache_hit"] is False
+    assert result["engine"] == "pip"
+    assert s3_client.upload_file.call_count == 2
+
+
+def test_handler_cache_miss_builds_and_populates_distinct_cache_bucket(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_boto3: MagicMock,
+    handler_module,
+) -> None:
+    zip_path, warm_uv_bin, _, _ = _patch_build_paths(monkeypatch, handler_module, tmp_path)
+    monkeypatch.setenv("BUCKET_NAME", "stack-bucket")
+    monkeypatch.setenv("OBJECT_KEY", "custom/layer.zip")
+    monkeypatch.setenv("BUILD_ENGINE", "pip")
+    monkeypatch.setenv("ENABLE_CACHE", "1")
+    monkeypatch.setenv("CACHE_HASH", "deadbeef" * 8)
+    monkeypatch.setenv("CACHE_BUCKET_NAME", "global-cache")
+    monkeypatch.setenv("CACHE_OBJECT_KEY", "cache/layer.zip")
+
+    s3_client = MagicMock(name="s3_client")
+    s3_client.head_object.side_effect = _make_s3_404_error()
+    fake_boto3.client.return_value = s3_client
+
+    monkeypatch.setattr(
+        handler_module.subprocess,
+        "run",
+        lambda cmd, check, env: _fake_run(
+            cmd, check, env, fixture_files={"pkg/__init__.py": "OK\n"}, warm_uv_bin=warm_uv_bin
+        ),
+    )
+
+    result = handler_module.handler({}, None)
+
+    assert result["cache_hit"] is False
+    assert result["cache_hash"] == "deadbeef" * 8
+    assert s3_client.upload_file.call_count == 2
+    s3_client.upload_file.assert_any_call(
+        str(zip_path),
+        "stack-bucket",
+        "custom/layer.zip",
+        ExtraArgs={"Metadata": {"cache-hash": "deadbeef" * 8}},
+    )
+    s3_client.upload_file.assert_any_call(
+        str(zip_path),
+        "global-cache",
+        "cache/layer.zip",
+        ExtraArgs={"Metadata": {"cache-hash": "deadbeef" * 8}},
+    )
+
+
+def test_handler_cache_403_error_propagates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_boto3: MagicMock,
+    handler_module,
+) -> None:
+    _patch_build_paths(monkeypatch, handler_module, tmp_path)
+    monkeypatch.setenv("BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("OBJECT_KEY", "cache/deps.zip")
+    monkeypatch.setenv("ENABLE_CACHE", "1")
+    monkeypatch.setenv("CACHE_BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("CACHE_OBJECT_KEY", "cache/deps.zip")
+
+    err = Exception("Access Denied")
+    err.response = {
+        "Error": {"Code": "403", "Message": "Forbidden"},
+        "ResponseMetadata": {"HTTPStatusCode": 403},
+    }
+    s3_client = MagicMock(name="s3_client")
+    s3_client.head_object.side_effect = err
+    fake_boto3.client.return_value = s3_client
+
+    with pytest.raises(Exception, match="Access Denied"):
+        handler_module.handler({}, None)
+
+
+def test_handler_force_rebuild_skips_cache_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_boto3: MagicMock,
+    handler_module,
+) -> None:
+    zip_path, warm_uv_bin, _, _ = _patch_build_paths(monkeypatch, handler_module, tmp_path)
+    monkeypatch.setenv("BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("OBJECT_KEY", "cache/deps.zip")
+    monkeypatch.setenv("BUILD_ENGINE", "pip")
+    monkeypatch.setenv("ENABLE_CACHE", "1")
+    monkeypatch.setenv("FORCE_REBUILD", "1")
+    monkeypatch.setenv("CACHE_HASH", "facefeed" * 8)
+    monkeypatch.setenv("CACHE_BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("CACHE_OBJECT_KEY", "cache/deps.zip")
+
+    s3_client = MagicMock(name="s3_client")
+    fake_boto3.client.return_value = s3_client
+
+    monkeypatch.setattr(
+        handler_module.subprocess,
+        "run",
+        lambda cmd, check, env: _fake_run(
+            cmd, check, env, fixture_files={"pkg/__init__.py": "OK\n"}, warm_uv_bin=warm_uv_bin
+        ),
+    )
+
+    result = handler_module.handler({}, None)
+
+    s3_client.head_object.assert_not_called()
+    assert result["cache_hit"] is False
+    assert result["engine"] == "pip"
+

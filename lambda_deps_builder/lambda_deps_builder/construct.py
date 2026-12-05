@@ -1,4 +1,5 @@
 import atexit
+import hashlib
 import json
 import shutil
 import tempfile
@@ -12,6 +13,54 @@ from aws_cdk import triggers
 from constructs import Construct
 
 _HANDLER_SOURCE_DIR = Path(__file__).parent / "builder_handler"
+_CACHE_SCHEMA_VERSION = "v1"
+_CACHE_HASH_KEY_LEN = 16
+
+
+def compute_cache_hash(
+    *,
+    requirements_content: bytes,
+    target_runtime: str,
+    target_architecture: str,
+    slim_layer: bool,
+    strip_binaries: bool,
+    prune_tests: bool,
+    prune_dist_info: bool,
+    exclude_patterns: List[str],
+    strip_binary_content: Optional[bytes] = None,
+) -> str:
+    """
+    Compute a deterministic SHA-256 cache key for a Lambda dependency layer build.
+
+    Normalizes line endings in `requirements_content` so Windows (CRLF) and Linux (LF)
+    developer machines produce identical hashes. Engine-agnostic (`uv` vs `pip`).
+    """
+    normalized_req = requirements_content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    payload = {
+        "schema": _CACHE_SCHEMA_VERSION,
+        "requirements_sha256": hashlib.sha256(normalized_req).hexdigest(),
+        "runtime": target_runtime,
+        "architecture": target_architecture,
+        "slim_layer": slim_layer,
+        "strip_binaries": strip_binaries if slim_layer else False,
+        "prune_tests": prune_tests if slim_layer else False,
+        "prune_dist_info": prune_dist_info if slim_layer else False,
+        "exclude_patterns": sorted(exclude_patterns) if slim_layer else [],
+        "strip_binary_sha256": (
+            hashlib.sha256(strip_binary_content).hexdigest()
+            if (slim_layer and strip_binaries and strip_binary_content is not None)
+            else None
+        ),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _normalize_cache_key_prefix(prefix: str) -> str:
+    cleaned = prefix.lstrip("/")
+    if cleaned and not cleaned.endswith("/"):
+        cleaned += "/"
+    return cleaned
 
 
 class LambdaDepsBuilder(Construct):
@@ -69,6 +118,17 @@ class LambdaDepsBuilder(Construct):
         ``importlib.metadata``.
     :param exclude_patterns: optional list of glob patterns (matched against relative
         POSIX paths or basenames) to remove during slimming.
+    :param enable_cache: whether to enable content-addressed S3 build caching. When True,
+        identical builds (requirements + runtime + architecture + slimming config) skip
+        installation and return in <100 ms via S3 ``head_object``. Defaults to True.
+    :param cache_bucket: optional persistent S3 bucket used to store and look up cached
+        layer zips. When provided without ``deps_bucket``, the ``LayerVersion`` is served
+        directly from ``cache_bucket`` (zero-copy). When paired with ``deps_bucket``,
+        cache hits use server-side S3 ``copy_object``.
+    :param cache_key_prefix: S3 key prefix for content-addressed cache artifacts.
+        Defaults to ``"cache/"``.
+    :param force_rebuild: when True, bypasses the S3 cache lookup and forces a fresh
+        build, overwriting the cached artifact. Defaults to False.
     """
 
     def __init__(
@@ -97,6 +157,10 @@ class LambdaDepsBuilder(Construct):
         prune_tests: bool = True,
         prune_dist_info: bool = False,
         exclude_patterns: Optional[List[str]] = None,
+        enable_cache: bool = True,
+        cache_bucket: Optional[s3.IBucket] = None,
+        cache_key_prefix: str = "cache/",
+        force_rebuild: bool = False,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -118,26 +182,17 @@ class LambdaDepsBuilder(Construct):
                 f"strip_binary_path does not exist: {strip_binary_path}"
             )
 
+        if cache_bucket is not None and not enable_cache:
+            raise ValueError(
+                "cache_bucket cannot be specified when enable_cache=False"
+            )
+
         self._target_architecture = target_architecture
-        self._deps_key = (
-            output_key
-            if output_key is not None
-            else f"deps-{target_architecture.name}-{construct_id}.zip"
-        )
         self._target_runtime = target_runtime
         self._build_engine = build_engine
         self._uv_package_spec = uv_package_spec
         self._fallback_to_pip = fallback_to_pip
         self._generate_size_report = generate_size_report
-        self._report_key: Optional[str] = (
-            (
-                report_output_key
-                if report_output_key is not None
-                else f"layer-analysis-{target_architecture.name}-{construct_id}.html"
-            )
-            if generate_size_report
-            else None
-        )
         self._slim_layer = slim_layer
         self._strip_binaries = strip_binaries
         self._prune_tests = prune_tests
@@ -145,8 +200,63 @@ class LambdaDepsBuilder(Construct):
         self._exclude_patterns = (
             list(exclude_patterns) if exclude_patterns is not None else []
         )
+        self._enable_cache = enable_cache
+        self._force_rebuild = force_rebuild
 
-        if deps_bucket is None:
+        self._cache_hash = compute_cache_hash(
+            requirements_content=requirements_txt_file.read_bytes(),
+            target_runtime=target_runtime.name,
+            target_architecture=target_architecture.name,
+            slim_layer=slim_layer,
+            strip_binaries=strip_binaries,
+            prune_tests=prune_tests,
+            prune_dist_info=prune_dist_info,
+            exclude_patterns=self._exclude_patterns,
+            strip_binary_content=(
+                strip_binary_path.read_bytes()
+                if strip_binary_path is not None
+                else None
+            ),
+        )
+        short_hash = self._cache_hash[:_CACHE_HASH_KEY_LEN]
+        norm_prefix = _normalize_cache_key_prefix(cache_key_prefix)
+        content_zip_key = (
+            f"{norm_prefix}{target_runtime.name}-{target_architecture.name}-{short_hash}.zip"
+        )
+        content_report_key = (
+            f"{norm_prefix}{target_runtime.name}-{target_architecture.name}-{short_hash}.html"
+        )
+
+        self._deps_key = (
+            output_key
+            if output_key is not None
+            else (
+                content_zip_key
+                if enable_cache
+                else f"deps-{target_architecture.name}-{construct_id}.zip"
+            )
+        )
+        self._report_key: Optional[str] = (
+            (
+                report_output_key
+                if report_output_key is not None
+                else (
+                    content_report_key
+                    if enable_cache
+                    else f"layer-analysis-{target_architecture.name}-{construct_id}.html"
+                )
+            )
+            if generate_size_report
+            else None
+        )
+        self._cache_key: Optional[str] = content_zip_key if enable_cache else None
+        self._cache_report_key: Optional[str] = (
+            content_report_key if (enable_cache and generate_size_report) else None
+        )
+
+        if deps_bucket is None and cache_bucket is not None:
+            deps_bucket = cache_bucket
+        elif deps_bucket is None:
             deps_bucket = s3.Bucket(
                 self,
                 "DepsBucket",
@@ -156,6 +266,11 @@ class LambdaDepsBuilder(Construct):
                 enforce_ssl=True,
             )
         self._deps_bucket = deps_bucket
+        self._cache_bucket: Optional[s3.IBucket] = (
+            (cache_bucket if cache_bucket is not None else deps_bucket)
+            if enable_cache
+            else None
+        )
 
         staged_asset_dir = _stage_handler_asset(
             requirements_txt_file,
@@ -177,9 +292,21 @@ class LambdaDepsBuilder(Construct):
             "PRUNE_TESTS": "1" if self._prune_tests else "0",
             "PRUNE_DIST_INFO": "1" if self._prune_dist_info else "0",
             "EXCLUDE_PATTERNS": json.dumps(self._exclude_patterns),
+            "ENABLE_CACHE": "1" if self._enable_cache else "0",
+            "FORCE_REBUILD": "1" if self._force_rebuild else "0",
+            "CACHE_HASH": self._cache_hash,
         }
         if self._report_key is not None:
             trigger_env["REPORT_OBJECT_KEY"] = self._report_key
+        if (
+            self._enable_cache
+            and self._cache_bucket is not None
+            and self._cache_key is not None
+        ):
+            trigger_env["CACHE_BUCKET_NAME"] = self._cache_bucket.bucket_name
+            trigger_env["CACHE_OBJECT_KEY"] = self._cache_key
+            if self._cache_report_key is not None:
+                trigger_env["CACHE_REPORT_OBJECT_KEY"] = self._cache_report_key
 
         self._trigger = triggers.TriggerFunction(
             self,
@@ -196,6 +323,33 @@ class LambdaDepsBuilder(Construct):
         deps_bucket.grant_put(self._trigger, objects_key_pattern=self._deps_key)
         if self._report_key is not None:
             deps_bucket.grant_put(self._trigger, objects_key_pattern=self._report_key)
+
+        if (
+            self._enable_cache
+            and self._cache_bucket is not None
+            and self._cache_key is not None
+        ):
+            self._cache_bucket.grant_read(
+                self._trigger, objects_key_pattern=self._cache_key
+            )
+            if (
+                self._cache_bucket is not self._deps_bucket
+                or self._cache_key != self._deps_key
+            ):
+                self._cache_bucket.grant_put(
+                    self._trigger, objects_key_pattern=self._cache_key
+                )
+            if self._cache_report_key is not None:
+                self._cache_bucket.grant_read(
+                    self._trigger, objects_key_pattern=self._cache_report_key
+                )
+                if (
+                    self._cache_bucket is not self._deps_bucket
+                    or self._cache_report_key != self._report_key
+                ):
+                    self._cache_bucket.grant_put(
+                        self._trigger, objects_key_pattern=self._cache_report_key
+                    )
 
         if (
             self._generate_size_report
@@ -270,6 +424,30 @@ class LambdaDepsBuilder(Construct):
     @property
     def exclude_patterns(self) -> List[str]:
         return list(self._exclude_patterns)
+
+    @property
+    def enable_cache(self) -> bool:
+        return self._enable_cache
+
+    @property
+    def cache_bucket(self) -> Optional[s3.IBucket]:
+        return self._cache_bucket
+
+    @property
+    def cache_hash(self) -> str:
+        return self._cache_hash
+
+    @property
+    def cache_key(self) -> Optional[str]:
+        return self._cache_key
+
+    @property
+    def cache_report_key(self) -> Optional[str]:
+        return self._cache_report_key
+
+    @property
+    def force_rebuild(self) -> bool:
+        return self._force_rebuild
 
     def as_layer_version(
         self,
