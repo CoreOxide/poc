@@ -18,20 +18,21 @@ The build runs on the same Lambda runtime + architecture that will execute the d
 ## Architecture
 
 ```
-synth ──> CDK creates: S3 bucket
+synth ──> CDK computes deterministic SHA-256 cache hash (requirements + runtime + arch + slimming)
+          CDK creates: S3 bucket (or reuses shared cache_bucket)
                        + TriggerFunction(runtime=python3.12, architecture=X)
-                       + LayerVersion(code=fromBucket, compatible_architectures=[X])
-deploy ──> 1. CFN creates bucket
+                       + LayerVersion(code=fromBucket, key=cache/{runtime}-{arch}-{hash16}.zip)
+deploy ──> 1. CFN creates bucket (if needed)
            2. CFN creates the TriggerFunction (handler asset bundles requirements.txt)
            3. Triggers framework invokes the function ONCE, synchronously, on AWS Lambda
               └─ handler runs ON ARCHITECTURE X:
-                                Astral `uv` bootstraps in /tmp & parallel downloads wheels:
-                                uv pip install -r requirements.txt --target /tmp/build/python
-                                (10x faster than pip; automatic fallback to pip if needed)
-                                slim_directory(): prune bytecode/tests/docs + strip *.so*
-                                zip /tmp/build  →  /tmp/deps.zip
-                                analyzer.py inspects .dist-info & sizes → layer-analysis.html
-                                s3.put_object(Bucket=..., Key=deps-X.zip & layer-analysis-X.html)
+                                s3.head_object(cache_key)
+                                  ├─ HIT  → skip build & return in <100 ms (or server-side copy_object)
+                                  └─ MISS → Astral `uv` parallel wheel install (pip fallback)
+                                            slim_directory(): prune bloat + strip *.so*
+                                            zip /tmp/build  →  /tmp/deps.zip
+                                            analyzer.py → layer-analysis.html
+                                            s3.upload_file(deps.zip & layer-analysis.html)
            4. CFN creates LayerVersion (depends_on the trigger) → reads zip from S3
            5. Consumer Function(architecture=X, layers=[layer]) runs with matching deps
 ```
@@ -89,6 +90,33 @@ Each deploy logs a CloudWatch breakdown of space saved and warns if the unzipped
 [INFO] Layer slimming complete: 195.40 MB -> 112.10 MB (42.6% reduction, saved 83.30 MB)
        breakdown: bytecode=18.20 MB, tests=24.50 MB, docs_meta=6.40 MB, stripped_so=34.20 MB (47 binaries), custom=0.00 MB
 ```
+
+## Content-Addressed Global Build Cache (Zero-Rebuild Deploys)
+
+By default (`enable_cache=True`), `LambdaDepsBuilder` computes a deterministic SHA-256 hash at CDK synth time from:
+- normalized `requirements.txt` content (`\r\n`/`\r` → `\n` so Windows and Linux/CI match),
+- `target_runtime` and `target_architecture`,
+- active slimming configuration (`slim_layer`, `strip_binaries`, `prune_tests`, `prune_dist_info`, `exclude_patterns`, and `strip_binary_path` content), and
+- internal cache schema version (`v1`, engine-agnostic across `uv` and `pip`).
+
+Before bootstrapping `uv` or touching `/tmp`, the trigger Lambda checks S3 with `head_object`. If the pre-built layer already exists, it skips the build completely and returns in **<100 ms**:
+
+```python
+shared_cache = s3.Bucket.from_bucket_name(self, "GlobalCache", "my-org-lambda-deps-cache")
+
+builder = LambdaDepsBuilder(
+    self, "Deps",
+    requirements_txt_file=Path(__file__).parent / "requirements.txt",
+    cache_bucket=shared_cache,  # LayerVersion served directly from cache_bucket (zero-copy)
+)
+```
+
+Configuration options:
+- `enable_cache: bool = True` — set to `False` to disable caching and restore legacy `deps-{ARCH}-{construct_id}.zip` keys.
+- `cache_bucket: Optional[s3.IBucket] = None` — persistent shared S3 bucket across stacks or ephemeral PR environments. When omitted, uses `deps_bucket` (or the auto-created bucket).
+- `cache_key_prefix: str = "cache/"` — S3 key prefix for content-addressed objects (`{prefix}{runtime}-{arch}-{hash16}.zip`).
+- `force_rebuild: bool = False` — set to `True` to bypass the S3 `head_object` check and refresh the cached artifact.
+
 ## Usage
 
 ```python

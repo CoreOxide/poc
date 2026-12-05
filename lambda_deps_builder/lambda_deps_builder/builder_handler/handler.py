@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 import boto3
 
@@ -171,6 +172,21 @@ def _parse_exclude_patterns(raw: str) -> list[str]:
     return parsed
 
 
+def _s3_object_size(s3_client, bucket: str, key: str) -> Optional[int]:
+    """Return object size in bytes via S3 ``head_object``, or ``None`` on 404."""
+    try:
+        resp = s3_client.head_object(Bucket=bucket, Key=key)
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict):
+            code = str(response.get("Error", {}).get("Code", ""))
+            status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code in ("404", "NoSuchKey", "NotFound") or status == 404:
+                return None
+        raise
+    return int(resp.get("ContentLength", 0))
+
+
 def handler(event, context):
     """
     Lambda entry point. Installs the bundled requirements.txt into a layer-shaped
@@ -196,7 +212,76 @@ def handler(event, context):
     target_runtime = os.environ.get("TARGET_RUNTIME", "")
     target_architecture = os.environ.get("TARGET_ARCHITECTURE", "")
 
+    enable_cache = _parse_bool_env("ENABLE_CACHE", "0")
+    force_rebuild = _parse_bool_env("FORCE_REBUILD", "0")
+    cache_hash = os.environ.get("CACHE_HASH", "")
+    cache_bucket = os.environ.get("CACHE_BUCKET_NAME", bucket_name)
+    cache_object_key = os.environ.get("CACHE_OBJECT_KEY", "")
+    cache_report_key = os.environ.get("CACHE_REPORT_OBJECT_KEY", "")
+    should_report = generate_size_report and bool(report_object_key)
+
     start_time = time.monotonic()
+    s3_client = None
+
+    if enable_cache and not force_rebuild and cache_object_key:
+        s3_client = boto3.client("s3")
+        cached_zip_size = _s3_object_size(s3_client, cache_bucket, cache_object_key)
+        if cached_zip_size is not None:
+            report_ok = True
+            if should_report and cache_report_key:
+                if _s3_object_size(s3_client, cache_bucket, cache_report_key) is None:
+                    report_ok = False
+                    print(
+                        f"[INFO] Cache partial hit ({cache_hash[:16]}): "
+                        "zip exists but HTML report is missing; rebuilding..."
+                    )
+            if report_ok:
+                if (cache_bucket, cache_object_key) != (bucket_name, object_key):
+                    s3_client.copy_object(
+                        CopySource={"Bucket": cache_bucket, "Key": cache_object_key},
+                        Bucket=bucket_name,
+                        Key=object_key,
+                    )
+                if (
+                    should_report
+                    and cache_report_key
+                    and (cache_bucket, cache_report_key)
+                    != (bucket_name, report_object_key)
+                ):
+                    s3_client.copy_object(
+                        CopySource={"Bucket": cache_bucket, "Key": cache_report_key},
+                        Bucket=bucket_name,
+                        Key=report_object_key,
+                    )
+                elapsed_ms = round((time.monotonic() - start_time) * 1000, 1)
+                print(
+                    f"[INFO] Cache HIT ({cache_hash[:16]}): "
+                    f"s3://{cache_bucket}/{cache_object_key} "
+                    f"({cached_zip_size} bytes) in {elapsed_ms} ms - skipped dependency build"
+                )
+                hit_result = {
+                    "bucket": bucket_name,
+                    "key": object_key,
+                    "size": cached_zip_size,
+                    "engine": "cache",
+                    "cache_hit": True,
+                    "cache_hash": cache_hash,
+                    "cache_bucket": cache_bucket,
+                    "cache_key": cache_object_key,
+                    "duration_ms": elapsed_ms,
+                }
+                if should_report:
+                    hit_result["report_key"] = report_object_key
+                return hit_result
+        else:
+            print(
+                f"[INFO] Cache MISS ({cache_hash[:16]}): "
+                f"s3://{cache_bucket}/{cache_object_key} not found; building dependencies..."
+            )
+    elif enable_cache and force_rebuild and cache_object_key:
+        print(
+            f"[INFO] Force rebuild enabled ({cache_hash[:16]}): skipping cache lookup..."
+        )
 
     # Warm-container reuse can leave previous installs on /tmp; start clean so the
     # produced zip reflects only the current requirements.txt.
@@ -259,22 +344,49 @@ def handler(event, context):
             },
         }
 
-    should_report = generate_size_report and bool(report_object_key)
     analysis = analyzer.analyze_directory(target) if should_report else None
 
     shutil.make_archive(str(_ZIP_BASE), "zip", root_dir=str(_BUILD_ROOT), base_dir="python")
     zip_size = _ZIP_PATH.stat().st_size
 
-    s3_client = boto3.client("s3")
-    s3_client.upload_file(str(_ZIP_PATH), bucket_name, object_key)
+    if s3_client is None:
+        s3_client = boto3.client("s3")
+
+    if enable_cache and cache_hash:
+        s3_client.upload_file(
+            str(_ZIP_PATH),
+            bucket_name,
+            object_key,
+            ExtraArgs={"Metadata": {"cache-hash": cache_hash}},
+        )
+    else:
+        s3_client.upload_file(str(_ZIP_PATH), bucket_name, object_key)
+
+    if (
+        enable_cache
+        and cache_object_key
+        and (cache_bucket, cache_object_key) != (bucket_name, object_key)
+    ):
+        if cache_hash:
+            s3_client.upload_file(
+                str(_ZIP_PATH),
+                cache_bucket,
+                cache_object_key,
+                ExtraArgs={"Metadata": {"cache-hash": cache_hash}},
+            )
+        else:
+            s3_client.upload_file(str(_ZIP_PATH), cache_bucket, cache_object_key)
 
     result = {
         "bucket": bucket_name,
         "key": object_key,
         "size": zip_size,
         "engine": used_engine,
+        "cache_hit": False,
         "slim": slim_stats,
     }
+    if cache_hash:
+        result["cache_hash"] = cache_hash
 
     if should_report and analysis is not None:
         duration_sec = round(time.monotonic() - start_time, 2)
@@ -297,6 +409,17 @@ def handler(event, context):
             report_object_key,
             ExtraArgs={"ContentType": "text/html; charset=utf-8"},
         )
+        if (
+            enable_cache
+            and cache_report_key
+            and (cache_bucket, cache_report_key) != (bucket_name, report_object_key)
+        ):
+            s3_client.upload_file(
+                str(_REPORT_PATH),
+                cache_bucket,
+                cache_report_key,
+                ExtraArgs={"ContentType": "text/html; charset=utf-8"},
+            )
         unzipped_mb = analysis["total_unzipped_bytes"] / (1024 * 1024)
         zipped_mb = zip_size / (1024 * 1024)
         print(
