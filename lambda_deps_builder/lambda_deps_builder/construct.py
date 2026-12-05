@@ -4,13 +4,15 @@ import json
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Optional, List, Literal
+from typing import Optional, List, Literal, Union
 
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Size
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_s3 as s3
 from aws_cdk import triggers
 from constructs import Construct
+
+from lambda_deps_builder.requirements_resolver import resolve_requirements
 
 _HANDLER_SOURCE_DIR = Path(__file__).parent / "builder_handler"
 _CACHE_SCHEMA_VERSION = "v1"
@@ -73,7 +75,19 @@ class LambdaDepsBuilder(Construct):
     :param scope: parent construct.
     :param construct_id: construct id.
     :param requirements_txt_file: path on the developer machine to a requirements.txt
-        whose dependencies should be installed inside Lambda.
+        whose dependencies should be installed inside Lambda. Mutually exclusive with
+        ``pyproject_file`` and ``lockfile``.
+    :param pyproject_file: path on the developer machine to a ``pyproject.toml``
+        (PEP 621, PEP 735, or Poetry). Resolved to canonical requirements at CDK synth time.
+        Mutually exclusive with ``requirements_txt_file`` and ``lockfile``.
+    :param lockfile: path on the developer machine to a ``poetry.lock`` or ``uv.lock``
+        file. Resolved to pinned requirements at CDK synth time. Mutually exclusive
+        with ``requirements_txt_file`` and ``pyproject_file``.
+    :param dependency_groups: optional list of dependency groups (e.g. ``["dev"]``) to
+        include when resolving ``pyproject_file`` or ``lockfile``. Defaults to main
+        dependencies only.
+    :param extras: optional list of optional dependency extras (e.g. ``["s3", "crypto"]``)
+        to include when resolving ``pyproject_file`` or ``lockfile``.
     :param target_runtime: the Lambda runtime to build for. Pip resolves wheels matching
         this runtime's Python version.
     :param target_architecture: the Lambda architecture to build for. The build runs on
@@ -136,7 +150,11 @@ class LambdaDepsBuilder(Construct):
         scope: Construct,
         construct_id: str,
         *,
-        requirements_txt_file: Path,
+        requirements_txt_file: Optional[Path] = None,
+        pyproject_file: Optional[Path] = None,
+        lockfile: Optional[Path] = None,
+        dependency_groups: Optional[List[str]] = None,
+        extras: Optional[List[str]] = None,
         target_runtime: lambda_.Runtime = lambda_.Runtime.PYTHON_3_12,
         target_architecture: lambda_.Architecture = lambda_.Architecture.X86_64,
         deps_bucket: Optional[s3.IBucket] = None,
@@ -164,10 +182,16 @@ class LambdaDepsBuilder(Construct):
     ) -> None:
         super().__init__(scope, construct_id)
 
-        if not requirements_txt_file.is_file():
-            raise FileNotFoundError(
-                f"requirements_txt_file does not exist: {requirements_txt_file}"
-            )
+        resolved = resolve_requirements(
+            requirements_txt_file=requirements_txt_file,
+            pyproject_file=pyproject_file,
+            lockfile=lockfile,
+            dependency_groups=dependency_groups,
+            extras=extras,
+        )
+        self._dependency_source = resolved.source_type
+        self._resolved_requirements = resolved.content
+        resolved_bytes = resolved.content.encode("utf-8")
 
         if build_engine not in ("uv", "pip"):
             raise ValueError(f"build_engine must be 'uv' or 'pip', got '{build_engine}'")
@@ -204,7 +228,7 @@ class LambdaDepsBuilder(Construct):
         self._force_rebuild = force_rebuild
 
         self._cache_hash = compute_cache_hash(
-            requirements_content=requirements_txt_file.read_bytes(),
+            requirements_content=resolved_bytes,
             target_runtime=target_runtime.name,
             target_architecture=target_architecture.name,
             slim_layer=slim_layer,
@@ -273,7 +297,7 @@ class LambdaDepsBuilder(Construct):
         )
 
         staged_asset_dir = _stage_handler_asset(
-            requirements_txt_file,
+            resolved_bytes,
             uv_binary_path=uv_binary_path,
             strip_binary_path=strip_binary_path,
         )
@@ -449,6 +473,14 @@ class LambdaDepsBuilder(Construct):
     def force_rebuild(self) -> bool:
         return self._force_rebuild
 
+    @property
+    def dependency_source(self) -> str:
+        return self._dependency_source
+
+    @property
+    def resolved_requirements(self) -> str:
+        return self._resolved_requirements
+
     def as_layer_version(
         self,
         scope: Construct,
@@ -501,14 +533,14 @@ class LambdaDepsBuilder(Construct):
 
 
 def _stage_handler_asset(
-    requirements_txt_file: Path,
+    requirements_source: Union[bytes, Path],
     uv_binary_path: Optional[Path] = None,
     strip_binary_path: Optional[Path] = None,
 ) -> str:
     """
-    Copy the in-Lambda handler module, slimmer module, and the user's requirements
-    file into a fresh directory so they can be packaged as a single asset. The directory
-    contents determine the asset hash, so changes to requirements.txt re-fire the trigger.
+    Copy the in-Lambda handler module, slimmer module, and the resolved requirements
+    content into a fresh directory so they can be packaged as a single asset. The directory
+    contents determine the asset hash, so changes to resolved requirements re-fire the trigger.
 
     If `uv_binary_path` is provided, stages the binary into `bin/uv` within the asset
     directory so it is bundled directly with the trigger function.
@@ -517,7 +549,7 @@ def _stage_handler_asset(
     The temp directory is registered for cleanup at process exit, since CDK only
     needs to read it during synth.
 
-    :param requirements_txt_file: user-supplied requirements file.
+    :param requirements_source: resolved requirements.txt content as UTF-8 bytes or a Path.
     :param uv_binary_path: optional local pre-compiled Linux uv binary.
     :param strip_binary_path: optional local pre-compiled Linux strip binary.
     :return: path to the staged directory as a string for `Code.from_asset`.
@@ -527,7 +559,10 @@ def _stage_handler_asset(
     shutil.copy(_HANDLER_SOURCE_DIR / "handler.py", staged_dir / "handler.py")
     shutil.copy(_HANDLER_SOURCE_DIR / "analyzer.py", staged_dir / "analyzer.py")
     shutil.copy(_HANDLER_SOURCE_DIR / "slimmer.py", staged_dir / "slimmer.py")
-    shutil.copy(requirements_txt_file, staged_dir / "requirements.txt")
+    if isinstance(requirements_source, Path):
+        shutil.copy(requirements_source, staged_dir / "requirements.txt")
+    else:
+        (staged_dir / "requirements.txt").write_bytes(requirements_source)
     if uv_binary_path is not None:
         bin_dir = staged_dir / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)

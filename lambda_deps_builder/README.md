@@ -18,7 +18,8 @@ The build runs on the same Lambda runtime + architecture that will execute the d
 ## Architecture
 
 ```
-synth ──> CDK computes deterministic SHA-256 cache hash (requirements + runtime + arch + slimming)
+synth ──> CDK resolves requirements.txt | pyproject.toml | poetry.lock | uv.lock
+          CDK computes deterministic SHA-256 cache hash (resolved reqs + runtime + arch + slimming)
           CDK creates: S3 bucket (or reuses shared cache_bucket)
                        + TriggerFunction(runtime=python3.12, architecture=X)
                        + LayerVersion(code=fromBucket, key=cache/{runtime}-{arch}-{hash16}.zip)
@@ -116,6 +117,50 @@ Configuration options:
 - `cache_bucket: Optional[s3.IBucket] = None` — persistent shared S3 bucket across stacks or ephemeral PR environments. When omitted, uses `deps_bucket` (or the auto-created bucket).
 - `cache_key_prefix: str = "cache/"` — S3 key prefix for content-addressed objects (`{prefix}{runtime}-{arch}-{hash16}.zip`).
 - `force_rebuild: bool = False` — set to `True` to bypass the S3 `head_object` check and refresh the cached artifact.
+
+## Native `pyproject.toml`, `poetry.lock`, and `uv.lock` Support
+
+Stop running `poetry export -f requirements.txt` or `uv export` before every `cdk deploy`. `LambdaDepsBuilder` natively resolves `pyproject.toml` (PEP 621, PEP 735 `[dependency-groups]`, and Poetry `[tool.poetry]`), `poetry.lock`, and `uv.lock` at CDK synth time using Python's standard library `tomllib` — with zero extra dependencies and zero local Docker.
+
+**Before (manual export + Docker):**
+```shell
+poetry export -f requirements.txt --without-hashes -o requirements.txt
+cdk deploy   # requires local Docker daemon for native wheels
+```
+
+**After (3 clean lines of CDK):**
+```python
+builder = LambdaDepsBuilder(
+    self, "Deps",
+    lockfile=Path(__file__).parent / "uv.lock",   # or poetry.lock, or pyproject_file=...
+)
+```
+
+Examples for all supported inputs:
+
+```python
+# 1. From pyproject.toml (PEP 621 / PEP 735 / Poetry) with optional extras & groups
+LambdaDepsBuilder(
+    self, "PyprojectDeps",
+    pyproject_file=Path(__file__).parent / "pyproject.toml",
+    extras=["s3"],
+    dependency_groups=["prod-extra"],
+)
+
+# 2. From poetry.lock (Poetry 1.x & 2.x)
+LambdaDepsBuilder(
+    self, "PoetryLockDeps",
+    lockfile=Path(__file__).parent / "poetry.lock",
+)
+
+# 3. From uv.lock (workspace root + transitive BFS with PEP 508 markers)
+LambdaDepsBuilder(
+    self, "UvLockDeps",
+    lockfile=Path(__file__).parent / "uv.lock",
+)
+```
+
+Because resolution happens at synth time into canonical sorted requirements, editing unrelated sections of `pyproject.toml` (such as `version`, `description`, or `[tool.ruff]`) does **not** bust your S3 build cache. Environment markers (`sys_platform`, `python_version`) are preserved and evaluated inside the target Linux Lambda.
 
 ## Usage
 
