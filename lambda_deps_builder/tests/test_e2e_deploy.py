@@ -247,3 +247,228 @@ app.synth()
             env=env,
             check=False,
         )
+
+
+def _create_minimal_wheel(wheel_dir: Path, pkg_name: str = "internal_demo_pkg") -> Path:
+    """Create a minimal valid pure-Python wheel for air-gapped S3 wheelhouse E2E testing."""
+    import hashlib
+    import base64
+    import zipfile
+
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    wheel_path = wheel_dir / f"{pkg_name}-1.0.0-py3-none-any.whl"
+    dist_info = f"{pkg_name}-1.0.0.dist-info"
+    files = {
+        f"{pkg_name}/__init__.py": b'def greet() -> str:\n    return "hello-from-private-wheelhouse"\n',
+        f"{dist_info}/METADATA": (
+            f"Metadata-Version: 2.1\nName: {pkg_name.replace('_', '-')}\nVersion: 1.0.0\n"
+        ).encode("utf-8"),
+        f"{dist_info}/WHEEL": (
+            "Wheel-Version: 1.0\nGenerator: e2e-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        ).encode("utf-8"),
+    }
+    record_lines = []
+    with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel, data in files.items():
+            zf.writestr(rel, data)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            record_lines.append(f"{rel},sha256={digest},{len(data)}")
+        record_lines.append(f"{dist_info}/RECORD,,")
+        zf.writestr(f"{dist_info}/RECORD", "\n".join(record_lines) + "\n")
+    return wheel_path
+
+
+def test_s3_wheelhouse_no_index_e2e_deploy(tmp_path: Path) -> None:
+    """Deploy a stack using an S3 wheelhouse with no_index=True and invoke consumer."""
+    cdk_cmd = _resolve_cdk_cmd()
+    if cdk_cmd is None:
+        pytest.skip("Neither cdk nor npx CLI on PATH")
+
+    region = _resolve_region()
+    stack_name = f"LambdaDepsBuilderWheelhouseE2E-{uuid.uuid4().hex[:8]}"
+    wheel_dir = tmp_path / "wheels_asset"
+    _create_minimal_wheel(wheel_dir, "internal_demo_pkg")
+
+    req_file = tmp_path / "requirements.txt"
+    req_file.write_text("internal-demo-pkg==1.0.0\n", encoding="utf-8")
+
+    consumer_dir = tmp_path / "consumer"
+    consumer_dir.mkdir()
+    (consumer_dir / "handler.py").write_text(
+        "import internal_demo_pkg\n\ndef handler(event, context):\n    return {'greeting': internal_demo_pkg.greet()}\n",
+        encoding="utf-8",
+    )
+
+    app_file = tmp_path / "app.py"
+    app_file.write_text(
+        f"""
+from pathlib import Path
+import aws_cdk as cdk
+from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_s3_deployment as s3_deploy
+from lambda_deps_builder import LambdaDepsBuilder
+
+app = cdk.App()
+stack = Stack(app, {stack_name!r})
+wh_bucket = s3.Bucket(
+    stack, "Wheelhouse",
+    auto_delete_objects=True,
+    removal_policy=RemovalPolicy.DESTROY,
+)
+upload = s3_deploy.BucketDeployment(
+    stack, "UploadWheels",
+    sources=[s3_deploy.Source.asset({str(wheel_dir)!r})],
+    destination_bucket=wh_bucket,
+    destination_key_prefix="wheels",
+)
+builder = LambdaDepsBuilder(
+    stack, "WheelhouseDeps",
+    requirements_txt_file=Path({str(req_file)!r}),
+    wheelhouse_bucket=wh_bucket,
+    wheelhouse_prefix="wheels/",
+    no_index=True,
+    build_engine="pip",
+)
+builder.trigger.node.add_dependency(upload)
+layer = builder.as_layer_version(stack, "WheelhouseLayer")
+fn = lambda_.Function(
+    stack, "Consumer",
+    runtime=lambda_.Runtime.PYTHON_3_12,
+    architecture=lambda_.Architecture.X86_64,
+    handler="handler.handler",
+    code=lambda_.Code.from_asset({str(consumer_dir)!r}),
+    layers=[layer],
+    timeout=Duration.seconds(15),
+)
+CfnOutput(stack, "ConsumerFunctionName", value=fn.function_name)
+app.synth()
+""",
+        encoding="utf-8",
+    )
+
+    import sys
+
+    env = {**os.environ, "CDK_DEFAULT_REGION": region, "AWS_REGION": region}
+    app_cmd = f"{sys.executable} {app_file}"
+    try:
+        subprocess.run(
+            [*cdk_cmd, "--app", app_cmd, "deploy", "--require-approval", "never", "--ci"],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+        )
+        cfn = boto3.client("cloudformation", region_name=region)
+        outputs = {
+            o["OutputKey"]: o["OutputValue"]
+            for o in cfn.describe_stacks(StackName=stack_name)["Stacks"][0].get("Outputs", [])
+        }
+        response = boto3.client("lambda", region_name=region).invoke(
+            FunctionName=outputs["ConsumerFunctionName"],
+            InvocationType="RequestResponse",
+            Payload=b"{}",
+        )
+        payload_bytes = response["Payload"].read()
+        assert response.get("FunctionError") is None, payload_bytes.decode(errors="replace")
+        payload = json.loads(payload_bytes)
+        assert payload["greeting"] == "hello-from-private-wheelhouse"
+    finally:
+        subprocess.run(
+            [*cdk_cmd, "--app", app_cmd, "destroy", "--force", "--ci"],
+            cwd=tmp_path,
+            env=env,
+            check=False,
+        )
+
+
+def test_codeartifact_e2e_deploy(tmp_path: Path) -> None:
+    """Deploy a stack with a real AWS CodeArtifact domain + repo and invoke consumer."""
+    cdk_cmd = _resolve_cdk_cmd()
+    if cdk_cmd is None:
+        pytest.skip("Neither cdk nor npx CLI on PATH")
+
+    region = _resolve_region()
+    suffix = uuid.uuid4().hex[:8]
+    stack_name = f"LambdaDepsBuilderCodeArtifactE2E-{suffix}"
+    domain_name = f"ldb-e2e-{suffix}"
+    req_file = tmp_path / "requirements.txt"
+    req_file.write_text("requests>=2.32.0\n", encoding="utf-8")
+    consumer_dir = _PROJECT_DIR / "lambda_deps_builder" / "example" / "consumer_handler"
+
+    app_file = tmp_path / "app.py"
+    app_file.write_text(
+        f"""
+from pathlib import Path
+import aws_cdk as cdk
+from aws_cdk import CfnOutput, Duration, Stack
+from aws_cdk import aws_codeartifact as codeartifact
+from aws_cdk import aws_lambda as lambda_
+from lambda_deps_builder import LambdaDepsBuilder
+
+app = cdk.App()
+stack = Stack(app, {stack_name!r})
+domain = codeartifact.CfnDomain(stack, "Domain", domain_name={domain_name!r})
+repo = codeartifact.CfnRepository(
+    stack, "Repo",
+    domain_name=domain.domain_name,
+    repository_name="pypi-store",
+    external_connections=["public:pypi"],
+)
+repo.add_dependency(domain)
+
+builder = LambdaDepsBuilder(
+    stack, "CADeps",
+    requirements_txt_file=Path({str(req_file)!r}),
+    codeartifact_repository_arn=repo.attr_arn,
+)
+builder.trigger.node.add_dependency(repo)
+layer = builder.as_layer_version(stack, "CALayer")
+fn = lambda_.Function(
+    stack, "Consumer",
+    runtime=lambda_.Runtime.PYTHON_3_12,
+    architecture=lambda_.Architecture.X86_64,
+    handler="handler.handler",
+    code=lambda_.Code.from_asset({str(consumer_dir)!r}),
+    layers=[layer],
+    timeout=Duration.seconds(15),
+)
+CfnOutput(stack, "ConsumerFunctionName", value=fn.function_name)
+app.synth()
+""",
+        encoding="utf-8",
+    )
+
+    import sys
+
+    env = {**os.environ, "CDK_DEFAULT_REGION": region, "AWS_REGION": region}
+    app_cmd = f"{sys.executable} {app_file}"
+    try:
+        subprocess.run(
+            [*cdk_cmd, "--app", app_cmd, "deploy", "--require-approval", "never", "--ci"],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+        )
+        cfn = boto3.client("cloudformation", region_name=region)
+        outputs = {
+            o["OutputKey"]: o["OutputValue"]
+            for o in cfn.describe_stacks(StackName=stack_name)["Stacks"][0].get("Outputs", [])
+        }
+        response = boto3.client("lambda", region_name=region).invoke(
+            FunctionName=outputs["ConsumerFunctionName"],
+            InvocationType="RequestResponse",
+            Payload=b"{}",
+        )
+        payload_bytes = response["Payload"].read()
+        assert response.get("FunctionError") is None, payload_bytes.decode(errors="replace")
+        payload = json.loads(payload_bytes)
+        assert payload["status"] == 200, payload
+        assert payload["len"] > 0, payload
+    finally:
+        subprocess.run(
+            [*cdk_cmd, "--app", app_cmd, "destroy", "--force", "--ci"],
+            cwd=tmp_path,
+            env=env,
+            check=False,
+        )

@@ -19,11 +19,17 @@ try:
 except ImportError:  # pragma: no cover - flat Lambda /var/task layout
     import slimmer  # type: ignore[no-redef]
 
+try:
+    from . import package_auth
+except ImportError:  # pragma: no cover - flat Lambda /var/task layout
+    import package_auth  # type: ignore[no-redef]
+
 _REQUIREMENTS_FILE = Path("/var/task/requirements.txt")
 _BUILD_ROOT = Path("/tmp/build")
 _ZIP_BASE = Path("/tmp/deps")
 _ZIP_PATH = _ZIP_BASE.with_suffix(".zip")
 _REPORT_PATH = Path("/tmp/layer-analysis.html")
+_WHEELHOUSE_DIR = Path("/tmp/wheelhouse")
 
 _BUNDLED_UV = Path("/var/task/bin/uv")
 _WARM_UV_DIR = Path("/tmp/uv_tool")
@@ -36,7 +42,10 @@ _STAGE_STRIP_DIR = Path("/tmp/strip_bin")
 _STAGE_STRIP_BIN = _STAGE_STRIP_DIR / "strip"
 
 
-def _resolve_uv_binary(uv_package_spec: str) -> Path:
+def _resolve_uv_binary(
+    uv_package_spec: str,
+    install_config: Optional[package_auth.PackageInstallConfig] = None,
+) -> Path:
     """
     Locate or bootstrap the `uv` executable.
 
@@ -68,22 +77,23 @@ def _resolve_uv_binary(uv_package_spec: str) -> Path:
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         "HOME": "/tmp",
     }
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            uv_package_spec,
-            "-t",
-            str(_WARM_UV_DIR),
-            "--no-cache-dir",
-            "--only-binary",
-            ":all:",
-        ],
-        check=True,
-        env=pip_env,
-    )
+    if install_config is not None:
+        pip_env.update(install_config.pip_env_overrides)
+    cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        uv_package_spec,
+        "-t",
+        str(_WARM_UV_DIR),
+        "--no-cache-dir",
+        "--only-binary",
+        ":all:",
+    ]
+    if install_config is not None:
+        cmd.extend(install_config.cli_args)
+    subprocess.run(cmd, check=True, env=pip_env)
 
     if _WARM_UV_BIN.is_file():
         try:
@@ -106,57 +116,66 @@ def _resolve_uv_binary(uv_package_spec: str) -> Path:
     raise RuntimeError(f"uv executable not found in {_WARM_UV_DIR} after pip install")
 
 
-def _run_uv_install(uv_bin: Path, target: Path) -> None:
+def _run_uv_install(
+    uv_bin: Path,
+    target: Path,
+    install_config: Optional[package_auth.PackageInstallConfig] = None,
+) -> None:
     """Run `uv pip install` inside Lambda with matching Python runtime."""
     uv_env = {
         **os.environ,
         "HOME": "/tmp",
         "UV_CACHE_DIR": "/tmp/.uv_cache",
     }
-    subprocess.run(
-        [
-            str(uv_bin),
-            "pip",
-            "install",
-            "-r",
-            str(_REQUIREMENTS_FILE),
-            "--target",
-            str(target),
-            "--python",
-            sys.executable,
-            "--no-cache",
-            "--only-binary",
-            ":all:",
-        ],
-        check=True,
-        env=uv_env,
-    )
+    if install_config is not None:
+        uv_env.update(install_config.uv_env_overrides)
+    cmd = [
+        str(uv_bin),
+        "pip",
+        "install",
+        "-r",
+        str(_REQUIREMENTS_FILE),
+        "--target",
+        str(target),
+        "--python",
+        sys.executable,
+        "--no-cache",
+        "--only-binary",
+        ":all:",
+    ]
+    if install_config is not None:
+        cmd.extend(install_config.cli_args)
+    subprocess.run(cmd, check=True, env=uv_env)
 
 
-def _run_pip_install(target: Path) -> None:
+def _run_pip_install(
+    target: Path,
+    install_config: Optional[package_auth.PackageInstallConfig] = None,
+) -> None:
     """Run standard `pip install` inside Lambda."""
     pip_env = {
         **os.environ,
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         "HOME": "/tmp",
     }
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "-r",
-            str(_REQUIREMENTS_FILE),
-            "-t",
-            str(target),
-            "--no-cache-dir",
-            "--only-binary",
-            ":all:",
-        ],
-        check=True,
-        env=pip_env,
-    )
+    if install_config is not None:
+        pip_env.update(install_config.pip_env_overrides)
+    cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "-r",
+        str(_REQUIREMENTS_FILE),
+        "-t",
+        str(target),
+        "--no-cache-dir",
+        "--only-binary",
+        ":all:",
+    ]
+    if install_config is not None:
+        cmd.extend(install_config.cli_args)
+    subprocess.run(cmd, check=True, env=pip_env)
 
 
 def _parse_bool_env(name: str, default: str) -> bool:
@@ -290,23 +309,29 @@ def handler(event, context):
     target = _BUILD_ROOT / "python"
     target.mkdir(parents=True)
 
+    install_config = package_auth.build_package_install_config(
+        os.environ,
+        wheelhouse_dir=_WHEELHOUSE_DIR,
+        s3_client=s3_client,
+    )
+
     used_engine = build_engine
     if build_engine == "uv":
         try:
-            uv_bin = _resolve_uv_binary(uv_package_spec)
-            _run_uv_install(uv_bin, target)
+            uv_bin = _resolve_uv_binary(uv_package_spec, install_config=install_config)
+            _run_uv_install(uv_bin, target, install_config=install_config)
         except Exception as e:
             if fallback_to_pip:
                 print(f"[WARN] uv build failed ({e}); falling back to standard pip install")
                 if target.exists():
                     shutil.rmtree(target)
                 target.mkdir(parents=True)
-                _run_pip_install(target)
+                _run_pip_install(target, install_config=install_config)
                 used_engine = "pip"
             else:
                 raise
     elif build_engine == "pip":
-        _run_pip_install(target)
+        _run_pip_install(target, install_config=install_config)
     else:
         raise ValueError(f"Unsupported BUILD_ENGINE: {build_engine}")
 
@@ -387,6 +412,8 @@ def handler(event, context):
     }
     if cache_hash:
         result["cache_hash"] = cache_hash
+    if install_config.sources_metadata:
+        result["package_sources"] = install_config.sources_metadata
 
     if should_report and analysis is not None:
         duration_sec = round(time.monotonic() - start_time, 2)

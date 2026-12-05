@@ -4,7 +4,7 @@ from lambda_deps_builder.requirements_resolver import (
     resolve_requirements,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __all__ = [
     "LambdaDepsBuilder",
     "ResolvedRequirements",

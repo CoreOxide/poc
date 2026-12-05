@@ -162,6 +162,46 @@ LambdaDepsBuilder(
 
 Because resolution happens at synth time into canonical sorted requirements, editing unrelated sections of `pyproject.toml` (such as `version`, `description`, or `[tool.ruff]`) does **not** bust your S3 build cache. Environment markers (`sys_platform`, `python_version`) are preserved and evaluated inside the target Linux Lambda.
 
+## Enterprise AWS CodeArtifact & Private Wheelhouse Auth
+
+`LambdaDepsBuilder` supports private enterprise package sources out of the box with least-privilege IAM wiring and zero plaintext credentials in CloudFormation:
+
+1. **AWS CodeArtifact (`codeartifact_repository_arn`)** — Automatically grants `codeartifact:GetAuthorizationToken` (scoped to the domain ARN), `codeartifact:GetRepositoryEndpoint` and `codeartifact:ReadFromRepository` (scoped to the repository ARN), and `sts:GetServiceBearerToken` (conditioned on `codeartifact.amazonaws.com`). At deploy time, the trigger Lambda exchanges a 15-minute token in memory and configures `uv`/`pip` automatically.
+
+```python
+LambdaDepsBuilder(
+    self, "EnterpriseDeps",
+    pyproject_file=Path(__file__).parent / "pyproject.toml",
+    codeartifact_repository_arn="arn:aws:codeartifact:us-east-1:123456789012:repository/my-domain/my-pypi-repo",
+)
+```
+
+2. **Private S3 Wheelhouse (`wheelhouse_bucket`, `wheelhouse_prefix`, `no_index`)** — Grants scoped S3 read permissions, downloads `*.whl` files into `/tmp/wheelhouse`, and passes `--find-links` (and optionally `--no-index` for air-gapped builds):
+
+```python
+wheelhouse = s3.Bucket.from_bucket_name(self, "Wheelhouse", "my-org-wheelhouse")
+LambdaDepsBuilder(
+    self, "AirgappedDeps",
+    requirements_txt_file=Path(__file__).parent / "requirements.txt",
+    wheelhouse_bucket=wheelhouse,
+    wheelhouse_prefix="wheels/python3.12/",
+    no_index=True,  # resolve strictly from S3 wheelhouse
+)
+```
+
+3. **Custom Private PyPI Index + Secrets Manager + VPC (`private_index_url`, `private_index_secret`, `vpc`)** — Supports Artifactory, Nexus, GitLab, or devpi with credentials fetched in-memory from AWS Secrets Manager (`{"username", "password"}`, `{"token"}`, `{"index_url"}`, or plaintext) and optional VPC placement for private registries:
+
+```python
+LambdaDepsBuilder(
+    self, "VpcPrivateDeps",
+    requirements_txt_file=Path(__file__).parent / "requirements.txt",
+    private_index_url="https://artifactory.internal/artifactory/api/pypi/pypi/simple",
+    private_index_secret=secretsmanager.Secret.from_secret_name_v2(self, "IdxSecret", "pypi-creds"),
+    vpc=my_vpc,
+    vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+)
+```
+
 ## Usage
 
 ```python

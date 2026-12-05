@@ -1,14 +1,29 @@
 import atexit
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Optional, List, Literal, Union
+from urllib.parse import urlsplit
 
-from aws_cdk import CfnOutput, Duration, RemovalPolicy, Size
+from aws_cdk import (
+    Arn,
+    ArnComponents,
+    ArnFormat,
+    CfnOutput,
+    Duration,
+    Fn,
+    RemovalPolicy,
+    Size,
+    Token,
+)
+from aws_cdk import aws_ec2 as ec2
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import triggers
 from constructs import Construct
 
@@ -17,6 +32,65 @@ from lambda_deps_builder.requirements_resolver import resolve_requirements
 _HANDLER_SOURCE_DIR = Path(__file__).parent / "builder_handler"
 _CACHE_SCHEMA_VERSION = "v1"
 _CACHE_HASH_KEY_LEN = 16
+_CODEARTIFACT_REPO_ARN_RE = re.compile(
+    r"^arn:(aws[a-z-]*):codeartifact:([a-z0-9-]+):(\d{12}):repository/([^/]+)/([^/]+)$"
+)
+
+
+def _derive_codeartifact_domain_arn(repo_arn: str) -> str:
+    """
+    Derive the CodeArtifact domain ARN from a repository ARN.
+
+    Supports both literal ARNs (validated strictly) and unresolved CDK Tokens
+    (e.g. ``CfnRepository.attr_arn``) using CloudFormation intrinsics.
+    """
+    if Token.is_unresolved(repo_arn):
+        parts = Arn.split(repo_arn, ArnFormat.SLASH_RESOURCE_NAME)
+        domain = Fn.select(0, Fn.split("/", parts.resource_name or ""))
+        return Arn.format(
+            ArnComponents(
+                partition=parts.partition,
+                service="codeartifact",
+                region=parts.region,
+                account=parts.account,
+                resource="domain",
+                resource_name=domain,
+            )
+        )
+
+    match = _CODEARTIFACT_REPO_ARN_RE.match(repo_arn.strip())
+    if not match:
+        raise ValueError(
+            "Invalid codeartifact_repository_arn "
+            f"'{repo_arn}'. Expected format: "
+            "arn:<partition>:codeartifact:<region>:<account>:repository/<domain>/<repository>"
+        )
+    partition, region, account, domain, _repository = match.groups()
+    return f"arn:{partition}:codeartifact:{region}:{account}:domain/{domain}"
+
+
+def _validate_index_url(url: str, param_name: str) -> None:
+    """Validate that an index URL uses http/https and has no embedded credentials."""
+    if Token.is_unresolved(url):
+        return
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(
+            f"{param_name} must be a valid http(s) URL, got '{url}'"
+        )
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(
+            f"{param_name} must not contain embedded credentials; "
+            "use private_index_secret (AWS Secrets Manager) instead"
+        )
+
+
+def _hash_safe_str(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    if Token.is_unresolved(value):
+        return "<token>"
+    return value
 
 
 def compute_cache_hash(
@@ -30,6 +104,13 @@ def compute_cache_hash(
     prune_dist_info: bool,
     exclude_patterns: List[str],
     strip_binary_content: Optional[bytes] = None,
+    codeartifact_repository_arn: Optional[str] = None,
+    codeartifact_as_extra_index: bool = False,
+    private_index_url: Optional[str] = None,
+    extra_index_urls: Optional[List[str]] = None,
+    wheelhouse_bucket_name: Optional[str] = None,
+    wheelhouse_prefix: str = "",
+    no_index: bool = False,
 ) -> str:
     """
     Compute a deterministic SHA-256 cache key for a Lambda dependency layer build.
@@ -38,7 +119,7 @@ def compute_cache_hash(
     developer machines produce identical hashes. Engine-agnostic (`uv` vs `pip`).
     """
     normalized_req = requirements_content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    payload = {
+    payload: dict = {
         "schema": _CACHE_SCHEMA_VERSION,
         "requirements_sha256": hashlib.sha256(normalized_req).hexdigest(),
         "runtime": target_runtime,
@@ -54,6 +135,20 @@ def compute_cache_hash(
             else None
         ),
     }
+    if codeartifact_repository_arn is not None:
+        payload["codeartifact_repository_arn"] = _hash_safe_str(codeartifact_repository_arn)
+    if codeartifact_as_extra_index:
+        payload["codeartifact_as_extra_index"] = True
+    if private_index_url is not None:
+        payload["private_index_url"] = _hash_safe_str(private_index_url)
+    if extra_index_urls:
+        payload["extra_index_urls"] = [_hash_safe_str(u) for u in extra_index_urls]
+    if wheelhouse_bucket_name is not None:
+        payload["wheelhouse_bucket_name"] = _hash_safe_str(wheelhouse_bucket_name)
+    if wheelhouse_prefix:
+        payload["wheelhouse_prefix"] = _normalize_cache_key_prefix(wheelhouse_prefix)
+    if no_index:
+        payload["no_index"] = True
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
@@ -143,6 +238,26 @@ class LambdaDepsBuilder(Construct):
         Defaults to ``"cache/"``.
     :param force_rebuild: when True, bypasses the S3 cache lookup and forces a fresh
         build, overwriting the cached artifact. Defaults to False.
+    :param codeartifact_repository_arn: optional AWS CodeArtifact repository ARN
+        (``arn:<partition>:codeartifact:<region>:<account>:repository/<domain>/<repo>``).
+        Automatically grants least-privilege IAM permissions and authenticates pip/uv
+        inside Lambda using a short-lived CodeArtifact token.
+    :param codeartifact_as_extra_index: when True, configures CodeArtifact as an
+        ``--extra-index-url`` instead of the primary ``--index-url``. Defaults to False.
+    :param private_index_url: optional custom PEP 503 PyPI simple index URL (e.g.
+        Artifactory, Nexus, devpi). Must not contain embedded credentials.
+    :param private_index_secret: optional AWS Secrets Manager secret containing
+        credentials for ``private_index_url`` (fetched in-memory at deploy time).
+    :param extra_index_urls: optional list of additional PEP 503 index URLs.
+    :param wheelhouse_bucket: optional S3 bucket containing pre-built ``*.whl`` files.
+        Downloaded to ``/tmp/wheelhouse`` and passed via ``--find-links``.
+    :param wheelhouse_prefix: optional S3 key prefix within ``wheelhouse_bucket``.
+    :param no_index: when True, passes ``--no-index`` so dependencies resolve strictly
+        from ``wheelhouse_bucket`` (air-gapped build). Defaults to False.
+    :param vpc: optional VPC in which to run the builder trigger Lambda (e.g. to reach
+        private in-VPC package registries or VPC endpoints).
+    :param vpc_subnets: optional subnet selection when ``vpc`` is specified.
+    :param security_groups: optional security groups when ``vpc`` is specified.
     """
 
     def __init__(
@@ -179,6 +294,17 @@ class LambdaDepsBuilder(Construct):
         cache_bucket: Optional[s3.IBucket] = None,
         cache_key_prefix: str = "cache/",
         force_rebuild: bool = False,
+        codeartifact_repository_arn: Optional[str] = None,
+        codeartifact_as_extra_index: bool = False,
+        private_index_url: Optional[str] = None,
+        private_index_secret: Optional[secretsmanager.ISecret] = None,
+        extra_index_urls: Optional[List[str]] = None,
+        wheelhouse_bucket: Optional[s3.IBucket] = None,
+        wheelhouse_prefix: str = "",
+        no_index: bool = False,
+        vpc: Optional[ec2.IVpc] = None,
+        vpc_subnets: Optional[ec2.SubnetSelection] = None,
+        security_groups: Optional[List[ec2.ISecurityGroup]] = None,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -211,6 +337,69 @@ class LambdaDepsBuilder(Construct):
                 "cache_bucket cannot be specified when enable_cache=False"
             )
 
+        if codeartifact_as_extra_index and codeartifact_repository_arn is None:
+            raise ValueError(
+                "codeartifact_as_extra_index=True requires codeartifact_repository_arn"
+            )
+
+        if (
+            codeartifact_repository_arn is not None
+            and not codeartifact_as_extra_index
+            and private_index_url is not None
+        ):
+            raise ValueError(
+                "codeartifact_repository_arn and private_index_url cannot both be the "
+                "primary index; set codeartifact_as_extra_index=True or pass secondary "
+                "indexes via extra_index_urls"
+            )
+
+        if private_index_secret is not None and private_index_url is None:
+            raise ValueError(
+                "private_index_secret requires private_index_url"
+            )
+
+        if wheelhouse_prefix and wheelhouse_bucket is None:
+            raise ValueError(
+                "wheelhouse_prefix requires wheelhouse_bucket"
+            )
+
+        if no_index and wheelhouse_bucket is None:
+            raise ValueError(
+                "no_index=True requires wheelhouse_bucket"
+            )
+
+        if no_index and (
+            codeartifact_repository_arn is not None
+            or private_index_url is not None
+            or bool(extra_index_urls)
+        ):
+            raise ValueError(
+                "no_index=True cannot be combined with codeartifact_repository_arn, "
+                "private_index_url, or extra_index_urls"
+            )
+
+        if (vpc_subnets is not None or security_groups is not None) and vpc is None:
+            raise ValueError(
+                "vpc_subnets and security_groups require vpc to be specified"
+            )
+
+        if private_index_url is not None:
+            _validate_index_url(private_index_url, "private_index_url")
+
+        resolved_extra_index_urls = list(extra_index_urls) if extra_index_urls is not None else []
+        for idx, extra_url in enumerate(resolved_extra_index_urls):
+            _validate_index_url(extra_url, f"extra_index_urls[{idx}]")
+
+        codeartifact_domain_arn: Optional[str] = None
+        if codeartifact_repository_arn is not None:
+            codeartifact_domain_arn = _derive_codeartifact_domain_arn(
+                codeartifact_repository_arn
+            )
+
+        norm_wheelhouse_prefix = (
+            _normalize_cache_key_prefix(wheelhouse_prefix) if wheelhouse_prefix else ""
+        )
+
         self._target_architecture = target_architecture
         self._target_runtime = target_runtime
         self._build_engine = build_engine
@@ -226,6 +415,13 @@ class LambdaDepsBuilder(Construct):
         )
         self._enable_cache = enable_cache
         self._force_rebuild = force_rebuild
+        self._codeartifact_repository_arn = codeartifact_repository_arn
+        self._codeartifact_as_extra_index = codeartifact_as_extra_index
+        self._private_index_url = private_index_url
+        self._extra_index_urls = resolved_extra_index_urls
+        self._wheelhouse_bucket = wheelhouse_bucket
+        self._wheelhouse_prefix = norm_wheelhouse_prefix
+        self._no_index = no_index
 
         self._cache_hash = compute_cache_hash(
             requirements_content=resolved_bytes,
@@ -241,6 +437,15 @@ class LambdaDepsBuilder(Construct):
                 if strip_binary_path is not None
                 else None
             ),
+            codeartifact_repository_arn=codeartifact_repository_arn,
+            codeartifact_as_extra_index=codeartifact_as_extra_index,
+            private_index_url=private_index_url,
+            extra_index_urls=resolved_extra_index_urls or None,
+            wheelhouse_bucket_name=(
+                wheelhouse_bucket.bucket_name if wheelhouse_bucket is not None else None
+            ),
+            wheelhouse_prefix=norm_wheelhouse_prefix,
+            no_index=no_index,
         )
         short_hash = self._cache_hash[:_CACHE_HASH_KEY_LEN]
         norm_prefix = _normalize_cache_key_prefix(cache_key_prefix)
@@ -332,21 +537,83 @@ class LambdaDepsBuilder(Construct):
             if self._cache_report_key is not None:
                 trigger_env["CACHE_REPORT_OBJECT_KEY"] = self._cache_report_key
 
+        if codeartifact_repository_arn is not None:
+            trigger_env["CODEARTIFACT_REPOSITORY_ARN"] = codeartifact_repository_arn
+            trigger_env["CODEARTIFACT_AS_EXTRA_INDEX"] = (
+                "1" if codeartifact_as_extra_index else "0"
+            )
+        if private_index_url is not None:
+            trigger_env["PRIVATE_INDEX_URL"] = private_index_url
+        if private_index_secret is not None:
+            trigger_env["PRIVATE_INDEX_SECRET_ARN"] = private_index_secret.secret_arn
+        if resolved_extra_index_urls:
+            trigger_env["EXTRA_INDEX_URLS"] = json.dumps(resolved_extra_index_urls)
+        if wheelhouse_bucket is not None:
+            trigger_env["WHEELHOUSE_BUCKET"] = wheelhouse_bucket.bucket_name
+            trigger_env["WHEELHOUSE_PREFIX"] = norm_wheelhouse_prefix
+        if no_index:
+            trigger_env["NO_INDEX"] = "1"
+
+        trigger_kwargs: dict = {
+            "runtime": target_runtime,
+            "architecture": target_architecture,
+            "handler": "handler.handler",
+            "code": lambda_.Code.from_asset(staged_asset_dir),
+            "timeout": build_timeout,
+            "memory_size": build_memory_mb,
+            "ephemeral_storage_size": Size.gibibytes(ephemeral_storage_gib),
+            "environment": trigger_env,
+        }
+        if vpc is not None:
+            trigger_kwargs["vpc"] = vpc
+            if vpc_subnets is not None:
+                trigger_kwargs["vpc_subnets"] = vpc_subnets
+            if security_groups is not None:
+                trigger_kwargs["security_groups"] = security_groups
+
         self._trigger = triggers.TriggerFunction(
             self,
             "Builder",
-            runtime=target_runtime,
-            architecture=target_architecture,
-            handler="handler.handler",
-            code=lambda_.Code.from_asset(staged_asset_dir),
-            timeout=build_timeout,
-            memory_size=build_memory_mb,
-            ephemeral_storage_size=Size.gibibytes(ephemeral_storage_gib),
-            environment=trigger_env,
+            **trigger_kwargs,
         )
         deps_bucket.grant_put(self._trigger, objects_key_pattern=self._deps_key)
         if self._report_key is not None:
             deps_bucket.grant_put(self._trigger, objects_key_pattern=self._report_key)
+
+        if codeartifact_repository_arn is not None and codeartifact_domain_arn is not None:
+            self._trigger.add_to_role_policy(
+                iam.PolicyStatement(
+                    actions=["codeartifact:GetAuthorizationToken"],
+                    resources=[codeartifact_domain_arn],
+                )
+            )
+            self._trigger.add_to_role_policy(
+                iam.PolicyStatement(
+                    actions=[
+                        "codeartifact:GetRepositoryEndpoint",
+                        "codeartifact:ReadFromRepository",
+                    ],
+                    resources=[codeartifact_repository_arn],
+                )
+            )
+            self._trigger.add_to_role_policy(
+                iam.PolicyStatement(
+                    actions=["sts:GetServiceBearerToken"],
+                    resources=["*"],
+                    conditions={
+                        "StringEquals": {
+                            "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                        }
+                    },
+                )
+            )
+
+        if private_index_secret is not None:
+            private_index_secret.grant_read(self._trigger)
+
+        if wheelhouse_bucket is not None:
+            wh_pattern = f"{norm_wheelhouse_prefix}*" if norm_wheelhouse_prefix else "*"
+            wheelhouse_bucket.grant_read(self._trigger, objects_key_pattern=wh_pattern)
 
         if (
             self._enable_cache
@@ -481,6 +748,30 @@ class LambdaDepsBuilder(Construct):
     def resolved_requirements(self) -> str:
         return self._resolved_requirements
 
+    @property
+    def codeartifact_repository_arn(self) -> Optional[str]:
+        return self._codeartifact_repository_arn
+
+    @property
+    def private_index_url(self) -> Optional[str]:
+        return self._private_index_url
+
+    @property
+    def extra_index_urls(self) -> List[str]:
+        return list(self._extra_index_urls)
+
+    @property
+    def wheelhouse_bucket(self) -> Optional[s3.IBucket]:
+        return self._wheelhouse_bucket
+
+    @property
+    def wheelhouse_prefix(self) -> str:
+        return self._wheelhouse_prefix
+
+    @property
+    def no_index(self) -> bool:
+        return self._no_index
+
     def as_layer_version(
         self,
         scope: Construct,
@@ -559,6 +850,7 @@ def _stage_handler_asset(
     shutil.copy(_HANDLER_SOURCE_DIR / "handler.py", staged_dir / "handler.py")
     shutil.copy(_HANDLER_SOURCE_DIR / "analyzer.py", staged_dir / "analyzer.py")
     shutil.copy(_HANDLER_SOURCE_DIR / "slimmer.py", staged_dir / "slimmer.py")
+    shutil.copy(_HANDLER_SOURCE_DIR / "package_auth.py", staged_dir / "package_auth.py")
     if isinstance(requirements_source, Path):
         shutil.copy(requirements_source, staged_dir / "requirements.txt")
     else:
