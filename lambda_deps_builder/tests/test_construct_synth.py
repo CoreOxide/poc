@@ -1072,6 +1072,223 @@ source = { registry = "https://pypi.org/simple" }
     resolved = resolve_requirements(lockfile=uv_lock)
     staged_dir = Path(_stage_handler_asset(resolved.content.encode("utf-8")))
     assert (staged_dir / "requirements.txt").read_text(encoding="utf-8") == "requests==2.32.3\n"
+    assert (staged_dir / "package_auth.py").is_file()
+
+
+def test_codeartifact_literal_arn_grants_least_privilege_iam(
+    tmp_requirements_file: Path,
+) -> None:
+    repo_arn = "arn:aws:codeartifact:us-east-1:123456789012:repository/my-org/pypi-internal"
+
+    def factory(stack: Stack) -> None:
+        LambdaDepsBuilder(
+            stack,
+            "CADeps",
+            requirements_txt_file=tmp_requirements_file,
+            codeartifact_repository_arn=repo_arn,
+        )
+
+    template = _synth_stack(factory)
+
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        Match.object_like(
+            {
+                "Environment": {
+                    "Variables": Match.object_like(
+                        {
+                            "CODEARTIFACT_REPOSITORY_ARN": repo_arn,
+                            "CODEARTIFACT_AS_EXTRA_INDEX": "0",
+                        }
+                    )
+                }
+            }
+        ),
+    )
+
+    statements = []
+    for policy in template.find_resources("AWS::IAM::Policy").values():
+        statements.extend(policy["Properties"]["PolicyDocument"]["Statement"])
+
+    assert any(
+        s.get("Action") == "codeartifact:GetAuthorizationToken"
+        and s.get("Resource") == "arn:aws:codeartifact:us-east-1:123456789012:domain/my-org"
+        for s in statements
+    )
+    assert any(
+        s.get("Action") == ["codeartifact:GetRepositoryEndpoint", "codeartifact:ReadFromRepository"]
+        and s.get("Resource") == repo_arn
+        for s in statements
+    )
+    assert any(
+        s.get("Action") == "sts:GetServiceBearerToken"
+        and s.get("Resource") == "*"
+        and s.get("Condition") == {"StringEquals": {"sts:AWSServiceName": "codeartifact.amazonaws.com"}}
+        for s in statements
+    )
+
+
+def test_codeartifact_token_arn_synthesizes_domain_arn_intrinsic(
+    tmp_requirements_file: Path,
+) -> None:
+    from aws_cdk import aws_codeartifact as codeartifact
+
+    def factory(stack: Stack) -> None:
+        domain = codeartifact.CfnDomain(stack, "Domain", domain_name="test-domain")
+        repo = codeartifact.CfnRepository(
+            stack, "Repo", domain_name=domain.domain_name, repository_name="test-repo"
+        )
+        LambdaDepsBuilder(
+            stack,
+            "CATokenDeps",
+            requirements_txt_file=tmp_requirements_file,
+            codeartifact_repository_arn=repo.attr_arn,
+        )
+
+    template = _synth_stack(factory)
+    statements = []
+    for policy in template.find_resources("AWS::IAM::Policy").values():
+        statements.extend(policy["Properties"]["PolicyDocument"]["Statement"])
+
+    assert any(
+        s.get("Action") == "codeartifact:GetAuthorizationToken"
+        and isinstance(s.get("Resource"), dict)
+        for s in statements
+    )
+
+
+def test_private_index_secret_and_wheelhouse_and_vpc_synth(
+    tmp_requirements_file: Path,
+) -> None:
+    from aws_cdk import aws_ec2 as ec2
+    from aws_cdk import aws_secretsmanager as secretsmanager
+
+    def factory(stack: Stack) -> None:
+        vpc = ec2.Vpc(stack, "Vpc", max_azs=2)
+        secret = secretsmanager.Secret(stack, "PyPiSecret")
+        wh_bucket = s3.Bucket(stack, "Wheelhouse")
+        LambdaDepsBuilder(
+            stack,
+            "EnterpriseDeps",
+            requirements_txt_file=tmp_requirements_file,
+            private_index_url="https://artifactory.internal/simple",
+            private_index_secret=secret,
+            extra_index_urls=["https://extra.internal/simple"],
+            wheelhouse_bucket=wh_bucket,
+            wheelhouse_prefix="wheels/py312",
+            vpc=vpc,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+        )
+
+    template = _synth_stack(factory)
+
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        Match.object_like(
+            {
+                "VpcConfig": Match.object_like(
+                    {
+                        "SecurityGroupIds": Match.any_value(),
+                        "SubnetIds": Match.any_value(),
+                    }
+                ),
+                "Environment": {
+                    "Variables": Match.object_like(
+                        {
+                            "PRIVATE_INDEX_URL": "https://artifactory.internal/simple",
+                            "WHEELHOUSE_PREFIX": "wheels/py312/",
+                        }
+                    )
+                },
+            }
+        ),
+    )
+
+
+def test_enterprise_parameter_validations_and_cache_hash(
+    tmp_requirements_file: Path,
+) -> None:
+    from aws_cdk import aws_ec2 as ec2
+    from aws_cdk import aws_secretsmanager as secretsmanager
+
+    app = cdk.App()
+    stack = Stack(app, "ValidationStack")
+    wh_bucket = s3.Bucket(stack, "WH")
+    secret = secretsmanager.Secret(stack, "Sec")
+
+    with pytest.raises(ValueError, match="embedded credentials"):
+        LambdaDepsBuilder(
+            stack,
+            "BadCreds",
+            requirements_txt_file=tmp_requirements_file,
+            private_index_url="https://user:pass@artifactory.internal/simple",
+        )
+
+    with pytest.raises(ValueError, match="no_index=True requires wheelhouse_bucket"):
+        LambdaDepsBuilder(
+            stack,
+            "BadNoIndex",
+            requirements_txt_file=tmp_requirements_file,
+            no_index=True,
+        )
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        LambdaDepsBuilder(
+            stack,
+            "BadNoIndexWithUrl",
+            requirements_txt_file=tmp_requirements_file,
+            wheelhouse_bucket=wh_bucket,
+            no_index=True,
+            private_index_url="https://artifactory.internal/simple",
+        )
+
+    with pytest.raises(ValueError, match="private_index_secret requires private_index_url"):
+        LambdaDepsBuilder(
+            stack,
+            "BadSecret",
+            requirements_txt_file=tmp_requirements_file,
+            private_index_secret=secret,
+        )
+
+    with pytest.raises(ValueError, match="cannot both be the primary index"):
+        LambdaDepsBuilder(
+            stack,
+            "BadDualPrimary",
+            requirements_txt_file=tmp_requirements_file,
+            codeartifact_repository_arn="arn:aws:codeartifact:us-east-1:123456789012:repository/d/r",
+            private_index_url="https://artifactory.internal/simple",
+        )
+
+    with pytest.raises(ValueError, match="require vpc"):
+        LambdaDepsBuilder(
+            stack,
+            "BadVpc",
+            requirements_txt_file=tmp_requirements_file,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+        )
+
+    base_hash = compute_cache_hash(
+        requirements_content=b"requests==2.32.3\n",
+        target_runtime="python3.12",
+        target_architecture="x86_64",
+        slim_layer=True,
+        strip_binaries=True,
+        prune_tests=True,
+        prune_dist_info=False,
+        exclude_patterns=[],
+    )
+    ca_hash = compute_cache_hash(
+        requirements_content=b"requests==2.32.3\n",
+        target_runtime="python3.12",
+        target_architecture="x86_64",
+        slim_layer=True,
+        strip_binaries=True,
+        prune_tests=True,
+        prune_dist_info=False,
+        exclude_patterns=[],
+        codeartifact_repository_arn="arn:aws:codeartifact:us-east-1:123456789012:repository/d/r",
+    )
+    assert base_hash != ca_hash
 
 
 def test_synth_rejects_missing_or_multiple_dependency_sources(tmp_requirements_file: Path) -> None:

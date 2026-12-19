@@ -19,6 +19,7 @@ def fake_boto3(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 @pytest.fixture
 def handler_module(fake_boto3: MagicMock):
     """Re-import the handler module fresh each test so module-level patches stick."""
+    sys.modules.pop("lambda_deps_builder.builder_handler.package_auth", None)
     sys.modules.pop("lambda_deps_builder.builder_handler.handler", None)
     return importlib.import_module("lambda_deps_builder.builder_handler.handler")
 
@@ -826,3 +827,104 @@ def test_handler_force_rebuild_skips_cache_lookup(
     assert result["cache_hit"] is False
     assert result["engine"] == "pip"
 
+
+
+def test_handler_propagates_codeartifact_and_wheelhouse_to_uv_bootstrap_and_install(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_boto3: MagicMock,
+    handler_module,
+) -> None:
+    _, warm_uv_bin, _, _ = _patch_build_paths(monkeypatch, handler_module, tmp_path)
+    wheelhouse_dir = tmp_path / "wheelhouse"
+    monkeypatch.setattr(handler_module, "_WHEELHOUSE_DIR", wheelhouse_dir)
+    monkeypatch.setenv("BUCKET_NAME", "my-bucket")
+    monkeypatch.setenv("OBJECT_KEY", "deps.zip")
+    monkeypatch.setenv(
+        "CODEARTIFACT_REPOSITORY_ARN",
+        "arn:aws:codeartifact:us-east-1:123456789012:repository/my-dom/my-repo",
+    )
+    monkeypatch.setenv("WHEELHOUSE_BUCKET", "wh-bucket")
+    monkeypatch.setenv("WHEELHOUSE_PREFIX", "wheels/")
+
+    ca_client = MagicMock(name="codeartifact")
+    ca_client.get_authorization_token.return_value = {"authorizationToken": "ca-tok-xyz"}
+    ca_client.get_repository_endpoint.return_value = {
+        "repositoryEndpoint": "https://my-dom-123.d.codeartifact.us-east-1.amazonaws.com/pypi/my-repo/"
+    }
+
+    s3_client = MagicMock(name="s3_client")
+    paginator = MagicMock()
+    paginator.paginate.return_value = [{"Contents": [{"Key": "wheels/pkg-1.0-py3-none-any.whl"}]}]
+    s3_client.get_paginator.return_value = paginator
+
+    def client_factory(service: str, **kwargs):
+        if service == "s3":
+            return s3_client
+        if service == "codeartifact":
+            return ca_client
+        raise AssertionError(f"Unexpected boto3 client: {service}")
+
+    fake_boto3.client.side_effect = client_factory
+    monkeypatch.setattr(handler_module.package_auth, "boto3", fake_boto3)
+
+    invocations: list[dict] = []
+
+    def fake_subprocess_run(cmd, check, env):
+        cmd_str = [str(c) for c in cmd]
+        invocations.append({"cmd": cmd_str, "env": env})
+        return _fake_run(
+            cmd,
+            check,
+            env,
+            fixture_files={"privpkg/__init__.py": "OK\n"},
+            warm_uv_bin=warm_uv_bin,
+        )
+
+    monkeypatch.setattr(handler_module.subprocess, "run", fake_subprocess_run)
+
+    result = handler_module.handler({}, None)
+
+    assert len(invocations) == 2
+    pip_bootstrap, uv_install = invocations
+    expected_index = (
+        "https://aws:ca-tok-xyz@my-dom-123.d.codeartifact.us-east-1.amazonaws.com/pypi/my-repo/simple/"
+    )
+    assert pip_bootstrap["env"]["PIP_INDEX_URL"] == expected_index
+    assert uv_install["env"]["UV_INDEX_URL"] == expected_index
+    assert "--find-links" in pip_bootstrap["cmd"]
+    assert str(wheelhouse_dir) in pip_bootstrap["cmd"]
+    assert "--find-links" in uv_install["cmd"]
+    assert str(wheelhouse_dir) in uv_install["cmd"]
+    assert all("ca-tok-xyz" not in arg for inv in invocations for arg in inv["cmd"])
+    assert result["package_sources"]["codeartifact"]["domain"] == "my-dom"
+    assert result["package_sources"]["wheelhouse"]["wheel_count"] == 1
+
+
+def test_handler_cache_hit_skips_codeartifact_and_wheelhouse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_boto3: MagicMock,
+    handler_module,
+) -> None:
+    _patch_build_paths(monkeypatch, handler_module, tmp_path)
+    monkeypatch.setenv("BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("OBJECT_KEY", "cache/deps.zip")
+    monkeypatch.setenv("ENABLE_CACHE", "1")
+    monkeypatch.setenv("CACHE_BUCKET_NAME", "cache-bucket")
+    monkeypatch.setenv("CACHE_OBJECT_KEY", "cache/deps.zip")
+    monkeypatch.setenv(
+        "CODEARTIFACT_REPOSITORY_ARN",
+        "arn:aws:codeartifact:us-east-1:123456789012:repository/my-dom/my-repo",
+    )
+    monkeypatch.setenv("WHEELHOUSE_BUCKET", "wh-bucket")
+
+    s3_client = MagicMock(name="s3_client")
+    s3_client.head_object.return_value = {"ContentLength": 42}
+    fake_boto3.client.return_value = s3_client
+
+    result = handler_module.handler({}, None)
+
+    assert result["cache_hit"] is True
+    fake_boto3.client.assert_called_once_with("s3")
+    s3_client.get_paginator.assert_not_called()
